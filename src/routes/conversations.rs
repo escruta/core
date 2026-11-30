@@ -1,0 +1,288 @@
+use crate::auth::{require_notebook_owner, AppJson, AppPath, AuthUser};
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    ChatMode, ConversationMessagesResponse, ConversationResponse, ConversationRow,
+    ConversationStatus, ConversationUpdateDTO, ConversationsPageResponse, MessageResponse,
+};
+use crate::services::chat_message::{
+    deserialize_cited_sources, deserialize_selected_source_ids, deserialize_thinking_steps,
+};
+use crate::state::AppState;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch};
+use axum::{Json, Router};
+use chrono::Utc;
+use serde::Deserialize;
+use sqlx::{MySql, QueryBuilder};
+use uuid::Uuid;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/notebooks/{notebookId}/conversations", get(get_conversations))
+        .route(
+            "/notebooks/{notebookId}/conversations/{conversationId}",
+            get(get_conversation_messages)
+                .patch(rename_conversation)
+                .delete(delete_conversation),
+        )
+        .route(
+            "/notebooks/{notebookId}/conversations/{conversationId}/seen",
+            patch(mark_conversation_seen),
+        )
+        .route(
+            "/notebooks/{notebookId}/conversations/{conversationId}/messages/{messageId}/select",
+            patch(select_message_version),
+        )
+}
+
+#[derive(Debug, Deserialize)]
+struct ConversationsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    search: Option<String>,
+    sort: Option<String>,
+}
+
+async fn get_conversations(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath(notebook_id): AppPath<Uuid>,
+    Query(params): Query<ConversationsQuery>,
+) -> AppResult<Json<ConversationsPageResponse>> {
+    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+
+    let bounded_limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let bounded_offset = params.offset.unwrap_or(0).max(0);
+    let sort = params.sort.as_deref().unwrap_or("Newest");
+    let term = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let order_clause = match sort {
+        "Oldest" => "updated_at ASC",
+        "Alphabetical" => "title ASC",
+        "Reverse Alphabetical" => "title DESC",
+        _ => "updated_at DESC",
+    };
+
+    let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
+        "SELECT id, notebook_id, title, mode, status, has_unseen_reply, version, created_at, updated_at FROM conversations WHERE notebook_id = ",
+    );
+    qb.push_bind(notebook_id);
+
+    let total: i64 = if let Some(t) = term {
+        let like = format!("%{t}%");
+        qb.push(" AND LOWER(title) LIKE LOWER(");
+        qb.push_bind(like.clone());
+        qb.push(")");
+
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversations WHERE notebook_id = ? AND LOWER(title) LIKE LOWER(?)",
+        )
+        .bind(notebook_id)
+        .bind(like)
+        .fetch_one(&state.pool)
+        .await?
+    } else {
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversations WHERE notebook_id = ?")
+            .bind(notebook_id)
+            .fetch_one(&state.pool)
+            .await?
+    };
+
+    qb.push(" ORDER BY ");
+    qb.push(order_clause);
+    qb.push(" LIMIT ");
+    qb.push_bind(bounded_limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(bounded_offset);
+
+    let rows = qb
+        .build_query_as::<ConversationRow>()
+        .fetch_all(&state.pool)
+        .await?;
+    let conversations: Vec<ConversationResponse> =
+        rows.iter().map(ConversationResponse::from).collect();
+    let has_more = (bounded_offset + conversations.len() as i64) < total;
+
+    Ok(Json(ConversationsPageResponse {
+        conversations,
+        total,
+        has_more,
+    }))
+}
+
+async fn get_conversation_messages(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath((notebook_id, conversation_id)): AppPath<(Uuid, String)>,
+) -> AppResult<Result<Json<ConversationMessagesResponse>, StatusCode>> {
+    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+
+    let Some(conv) = find_conversation(&state.pool, &conversation_id, notebook_id).await? else {
+        return Ok(Err(StatusCode::NOT_FOUND));
+    };
+
+    let resp = build_conversation_messages_response(&state, &conv).await?;
+    Ok(Ok(Json(resp)))
+}
+
+async fn select_message_version(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath((notebook_id, conversation_id, message_id)): AppPath<(Uuid, String, i64)>,
+) -> AppResult<Result<Json<ConversationMessagesResponse>, StatusCode>> {
+    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+
+    let Some(conv) = find_conversation(&state.pool, &conversation_id, notebook_id).await? else {
+        return Ok(Err(StatusCode::NOT_FOUND));
+    };
+
+    let selected = state
+        .chat_messages
+        .select_message_version(&conversation_id, message_id)
+        .await?;
+    if selected.is_none() {
+        return Ok(Err(StatusCode::NOT_FOUND));
+    }
+
+    let resp = build_conversation_messages_response(&state, &conv).await?;
+    Ok(Ok(Json(resp)))
+}
+
+async fn rename_conversation(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath((notebook_id, conversation_id)): AppPath<(Uuid, String)>,
+    AppJson(dto): AppJson<ConversationUpdateDTO>,
+) -> AppResult<Result<Json<ConversationResponse>, StatusCode>> {
+    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+
+    let trimmed = dto.title.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation(&[("title", "must not be blank")]));
+    }
+
+    let Some(mut conv) = find_conversation(&state.pool, &conversation_id, notebook_id).await? else {
+        return Ok(Err(StatusCode::NOT_FOUND));
+    };
+
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "UPDATE conversations SET title = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+    )
+    .bind(trimmed)
+    .bind(now)
+    .bind(&conversation_id)
+    .execute(&state.pool)
+    .await?;
+
+    conv.title = trimmed.to_string();
+    conv.updated_at = Some(now);
+    Ok(Ok(Json(ConversationResponse::from(&conv))))
+}
+
+async fn mark_conversation_seen(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath((notebook_id, conversation_id)): AppPath<(Uuid, String)>,
+) -> AppResult<StatusCode> {
+    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+
+    let Some(conv) = find_conversation(&state.pool, &conversation_id, notebook_id).await? else {
+        return Ok(StatusCode::NOT_FOUND);
+    };
+
+    if conv.has_unseen_reply {
+        sqlx::query(
+            "UPDATE conversations SET has_unseen_reply = false, updated_at = CURRENT_TIMESTAMP, version = version + 1 WHERE id = ?",
+        )
+        .bind(&conversation_id)
+        .execute(&state.pool)
+        .await?;
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_conversation(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath((notebook_id, conversation_id)): AppPath<(Uuid, String)>,
+) -> AppResult<StatusCode> {
+    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+
+    let Some(_) = find_conversation(&state.pool, &conversation_id, notebook_id).await? else {
+        return Ok(StatusCode::NOT_FOUND);
+    };
+
+    state
+        .chat_messages
+        .delete_by_conversation_id(&conversation_id)
+        .await?;
+    sqlx::query("DELETE FROM conversations WHERE id = ? AND notebook_id = ?")
+        .bind(&conversation_id)
+        .bind(notebook_id)
+        .execute(&state.pool)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn find_conversation(
+    pool: &sqlx::MySqlPool,
+    conversation_id: &str,
+    notebook_id: Uuid,
+) -> AppResult<Option<ConversationRow>> {
+    let row = sqlx::query_as::<_, ConversationRow>(
+        r#"
+        SELECT id, notebook_id, title, mode, status, has_unseen_reply, version, created_at, updated_at
+        FROM conversations
+        WHERE id = ? AND notebook_id = ?
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(notebook_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+async fn build_conversation_messages_response(
+    state: &AppState,
+    conv: &ConversationRow,
+) -> AppResult<ConversationMessagesResponse> {
+    let active_branch = state.chat_messages.get_active_branch(&conv.id).await?;
+
+    let messages = active_branch
+        .into_iter()
+        .map(|node| {
+            let m = node.message;
+            let cited_sources = deserialize_cited_sources(&m);
+            let selected_sources_count = deserialize_selected_source_ids(&m).len();
+            let thinking_steps = deserialize_thinking_steps(&m);
+            MessageResponse {
+                id: m.id,
+                parent_id: m.parent_id,
+                sibling_ids: node.sibling_ids,
+                content: m.content,
+                message_type: m.role,
+                cited_sources,
+                selected_sources_count,
+                thinking_steps,
+                thinking_duration_ms: m.thinking_duration_ms,
+            }
+        })
+        .collect();
+
+    Ok(ConversationMessagesResponse {
+        conversation_id: conv.id.clone(),
+        mode: ChatMode::from_db_str(&conv.mode),
+        status: ConversationStatus::from_db_str(&conv.status),
+        has_unseen_reply: conv.has_unseen_reply,
+        messages,
+    })
+}

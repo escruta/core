@@ -1,0 +1,768 @@
+use crate::config::AppConfig;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    JobStatus, NotebookSummaryDTO, SourceJobRow, SourceJobType, SourceRow, SourceStatus,
+    SummaryResponse,
+};
+use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, AiProvider};
+use crate::services::chunk_indexing::ChunkIndexingService;
+use crate::services::helper::HelperClient;
+use crate::services::notebook_context::NotebookContextService;
+use crate::services::sse_notifications::SseNotificationService;
+use crate::services::touch_notebook_last_activity;
+use chrono::{Duration as ChronoDuration, Utc};
+use futures::stream::{self, StreamExt};
+use serde_json::json;
+use sqlx::MySqlPool;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+const SUMMARY_CHUNK_SIZE: usize = 50_000;
+const STALE_JOB_MINUTES: i64 = 30;
+
+const SOURCE_SUMMARY_SYSTEM_PROMPT: &str = r#"You are an expert at distilling complex information into clear, concise summaries.
+Your task is to create a summary of the provided content that captures its essential information and main points.
+
+RULES:
+- Write a concise paragraph of 2-3 sentences.
+- Focus on the **key concepts**, **findings**, or **conclusions**.
+- Use **bold** for key terms and *italic* for emphasis (sparingly).
+- Start directly with the subject matter.
+- Do NOT use introductory phrases like "This content discusses..." or "The author says..."."#;
+
+const NOTEBOOK_SUMMARY_SYSTEM_PROMPT: &str = r#"You are an expert at identifying the core essence and central themes of a set of study materials.
+Your task is to write a comprehensive summary paragraph of 4-6 lines about the central subject matter of this notebook.
+
+RULES:
+- Focus on the **CENTRAL THEME** and **UNIFYING CONCEPTS** of all provided sources
+- Identify the main subject and its most significant aspects
+- Use **bold** for key terms and *italic* for emphasis (sparingly)
+- Write as if explaining the topic directly to a student, providing a clear bird's-eye view
+- Do NOT start with phrases like "The articles...", "The sources...", "This content..." or similar
+- Start directly with the core subject matter (e.g., "Quantum computing is a field that...")
+- Ensure the summary provides a cohesive understanding of how the various pieces of information relate to each other"#;
+
+const NOTEBOOK_SUMMARY_TOPICS_SYSTEM_PROMPT: &str = r#"You are an expert at identifying the core essence and central themes of a set of study materials.
+Your task is to write a comprehensive summary paragraph of 4-6 lines about the central subject matter of this notebook.
+
+RULES:
+- Focus on the **CENTRAL THEME** and **UNIFYING CONCEPTS** of all provided sources
+- Identify the main subject and its most significant aspects
+- Use **bold** for key terms and *italic* for emphasis (sparingly)
+- Write as if explaining the topic directly to a student, providing a clear bird's-eye view
+- Do NOT start with phrases like "The articles...", "The sources...", "This content..." or similar
+- Start directly with the core subject matter (e.g., "Quantum computing is a field that...")
+- Ensure the summary provides a cohesive understanding of how the various pieces of information relate to each other
+- Additionally, extract a list of 5 to 8 "topics": short labels (1-3 words) naming the most important concepts, themes or entities covered
+- Each topic must be a concise noun phrase, not a full sentence
+- Do NOT repeat the summary text as a topic, and do NOT use generic words like "introduction" or "overview"
+- Order topics from most to least important"#;
+
+const SUMMARY_SCHEMA: &str = r#"{"summary": "string"}"#;
+const NOTEBOOK_SUMMARY_SCHEMA: &str = r#"{"summary": "string", "topics": ["string"]}"#;
+
+#[derive(Clone)]
+pub struct SourceJobService {
+    pool: MySqlPool,
+    helper: Arc<dyn HelperClient>,
+    chunk_indexing: ChunkIndexingService,
+    notebook_context: NotebookContextService,
+    ai: Arc<dyn AiProvider>,
+    sse: SseNotificationService,
+    job_slots: Arc<Semaphore>,
+    summary_parallelism: usize,
+    summary_max_chunks: usize,
+}
+
+impl SourceJobService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pool: MySqlPool,
+        helper: Arc<dyn HelperClient>,
+        chunk_indexing: ChunkIndexingService,
+        notebook_context: NotebookContextService,
+        ai: Arc<dyn AiProvider>,
+        sse: SseNotificationService,
+        config: &AppConfig,
+    ) -> Self {
+        Self {
+            pool,
+            helper,
+            chunk_indexing,
+            notebook_context,
+            ai,
+            sse,
+            job_slots: Arc::new(Semaphore::new(config.jobs_max_concurrency.max(1))),
+            summary_parallelism: config.jobs_summary_parallelism.max(1),
+            summary_max_chunks: config.jobs_summary_max_chunks,
+        }
+    }
+
+    pub async fn start_extract_job(
+        &self,
+        source_id: Uuid,
+        notebook_id: Uuid,
+        file_path: Option<String>,
+        file_name: Option<String>,
+    ) -> AppResult<Uuid> {
+        let job_id = Uuid::now_v7();
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO source_jobs (
+                id, source_id, notebook_id, type, status, file_path, file_name,
+                version, created_at, updated_at
+            ) VALUES (?, ?, ?, 'EXTRACT', 'PENDING', ?, ?, 0, ?, ?)
+            "#,
+        )
+        .bind(job_id)
+        .bind(source_id)
+        .bind(notebook_id)
+        .bind(&file_path)
+        .bind(&file_name)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        self.dispatch(job_id);
+        Ok(job_id)
+    }
+
+    pub async fn start_source_summary_job(
+        &self,
+        source_id: Uuid,
+        notebook_id: Uuid,
+    ) -> AppResult<Uuid> {
+        let existing: Option<(Uuid,)> = sqlx::query_as(
+            r#"
+            SELECT id FROM source_jobs
+            WHERE source_id = ? AND type = 'SOURCE_SUMMARY' AND status IN ('PENDING', 'PROCESSING')
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((existing_id,)) = existing {
+            return Ok(existing_id);
+        }
+
+        let job_id = Uuid::now_v7();
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO source_jobs (
+                id, source_id, notebook_id, type, status, version, created_at, updated_at
+            ) VALUES (?, ?, ?, 'SOURCE_SUMMARY', 'PENDING', 0, ?, ?)
+            "#,
+        )
+        .bind(job_id)
+        .bind(source_id)
+        .bind(notebook_id)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        self.dispatch(job_id);
+        Ok(job_id)
+    }
+
+    pub async fn start_notebook_summary_job(&self, notebook_id: Uuid) -> AppResult<Uuid> {
+        let existing: Option<(Uuid,)> = sqlx::query_as(
+            r#"
+            SELECT id FROM source_jobs
+            WHERE notebook_id = ? AND type = 'NOTEBOOK_SUMMARY' AND status IN ('PENDING', 'PROCESSING')
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(notebook_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((existing_id,)) = existing {
+            return Ok(existing_id);
+        }
+
+        let job_id = Uuid::now_v7();
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO source_jobs (
+                id, source_id, notebook_id, type, status, version, created_at, updated_at
+            ) VALUES (?, NULL, ?, 'NOTEBOOK_SUMMARY', 'PENDING', 0, ?, ?)
+            "#,
+        )
+        .bind(job_id)
+        .bind(notebook_id)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        self.dispatch(job_id);
+        Ok(job_id)
+    }
+
+    pub fn dispatch(&self, job_id: Uuid) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let Ok(_permit) = service.job_slots.clone().acquire_owned().await else {
+                return;
+            };
+            service.process_job(job_id).await;
+        });
+    }
+
+    pub async fn resume_pending_jobs(&self) {
+        match sqlx::query(
+            "UPDATE source_jobs SET status = 'PENDING', updated_at = CURRENT_TIMESTAMP WHERE status = 'PROCESSING'",
+        )
+        .execute(&self.pool)
+        .await
+        {
+            Ok(res) if res.rows_affected() > 0 => {
+                tracing::info!("Requeued {} orphaned source jobs", res.rows_affected());
+            }
+            Err(e) => {
+                tracing::warn!("Could not requeue orphaned source jobs: {}", e);
+                return;
+            }
+            _ => {}
+        }
+
+        let pending: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM source_jobs WHERE status IN ('PENDING', 'PROCESSING')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        if !pending.is_empty() {
+            tracing::info!("Resuming {} pending source jobs", pending.len());
+            for (job_id,) in pending {
+                self.dispatch(job_id);
+            }
+        }
+    }
+
+    pub async fn process_job(&self, job_id: Uuid) {
+        let stale_before = Utc::now() - ChronoDuration::minutes(STALE_JOB_MINUTES);
+        let claimed = sqlx::query(
+            r#"
+            UPDATE source_jobs
+            SET status = 'PROCESSING', updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+              AND (status = 'PENDING' OR (status = 'PROCESSING' AND updated_at < ?))
+            "#,
+        )
+        .bind(job_id)
+        .bind(stale_before)
+        .execute(&self.pool)
+        .await;
+
+        if claimed.map(|r| r.rows_affected()).unwrap_or(0) == 0 {
+            return;
+        }
+
+        let job: Option<SourceJobRow> = sqlx::query_as(
+            r#"
+            SELECT id, source_id, notebook_id, type, status, result, error_message,
+                   file_path, file_name, version, created_at, updated_at, completed_at
+            FROM source_jobs
+            WHERE id = ?
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let Some(mut job) = job else {
+            return;
+        };
+
+        let Some(job_type) = SourceJobType::from_db_str(&job.r#type) else {
+            return;
+        };
+
+        let run_result = match job_type {
+            SourceJobType::Extract => self.process_extract(&mut job).await,
+            SourceJobType::SourceSummary => self.process_source_summary(&mut job).await,
+            SourceJobType::NotebookSummary => self.process_notebook_summary(&mut job).await,
+        };
+
+        match run_result {
+            Ok(owner_id) => {
+                let now = Utc::now();
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE source_jobs
+                    SET status = 'COMPLETED', result = ?, completed_at = ?, updated_at = ?, version = version + 1
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(&job.result)
+                .bind(now)
+                .bind(now)
+                .bind(job.id)
+                .execute(&self.pool)
+                .await;
+                job.status = JobStatus::Completed.as_db_str().to_string();
+                self.publish_completion(&job, job_type, owner_id).await;
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                tracing::error!("Source job {} ({}) failed: {}", job_id, job.r#type, err_msg);
+                let now = Utc::now();
+                if job_type == SourceJobType::Extract {
+                    if let Ok(mut tx) = self.pool.begin().await {
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE source_jobs
+                            SET status = 'FAILED', error_message = ?, completed_at = ?, updated_at = ?, version = version + 1
+                            WHERE id = ?
+                            "#,
+                        )
+                        .bind(&err_msg)
+                        .bind(now)
+                        .bind(now)
+                        .bind(job.id)
+                        .execute(&mut *tx)
+                        .await;
+                        if let Some(sid) = job.source_id {
+                            let _ = sqlx::query(
+                                "UPDATE sources SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            )
+                            .bind(sid)
+                            .execute(&mut *tx)
+                            .await;
+                        }
+                        let _ = tx.commit().await;
+                    }
+                    if let Some(nb_id) = job.notebook_id {
+                        let _ = touch_notebook_last_activity(&self.pool, nb_id).await;
+                    }
+                } else {
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE source_jobs
+                        SET status = 'FAILED', error_message = ?, completed_at = ?, updated_at = ?, version = version + 1
+                        WHERE id = ?
+                        "#,
+                    )
+                    .bind(&err_msg)
+                    .bind(now)
+                    .bind(now)
+                    .bind(job.id)
+                    .execute(&self.pool)
+                    .await;
+                    if let Some(nb_id) = job.notebook_id {
+                        let _ = touch_notebook_last_activity(&self.pool, nb_id).await;
+                    }
+                }
+                job.error_message = Some(err_msg);
+                job.status = JobStatus::Failed.as_db_str().to_string();
+                self.publish_failure(&job, job_type).await;
+            }
+        }
+
+        if let Some(ref fp) = job.file_path {
+            let _ = tokio::fs::remove_file(fp).await;
+        }
+    }
+
+    async fn process_extract(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
+        let source_id = job
+            .source_id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing source_id on extract job")))?;
+
+        let source: SourceRow = sqlx::query_as(
+            r#"
+            SELECT id, notebook_id, source_group_id, icon, title, content,
+                   is_converted_by_ai, summary, status, type, link, created_at, updated_at
+            FROM sources
+            WHERE id = ?
+            "#,
+        )
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
+
+        let (extracted_title, content) = if let Some(ref fp) = job.file_path {
+            let path = Path::new(fp);
+            if !path.exists() {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "Uploaded file no longer exists"
+                )));
+            }
+            let fname = job.file_name.as_deref().unwrap_or("upload.bin");
+            let resp = self.helper.extract_file(path, fname).await?;
+            (None, resp.content.unwrap_or_default())
+        } else if let Some(link) = source.link.as_deref().filter(|l| !l.trim().is_empty()) {
+            let resp = self.helper.extract_url(link).await?;
+            (resp.title, resp.content.unwrap_or_default())
+        } else {
+            (Some(source.title.clone()), source.content.clone())
+        };
+
+        if content.trim().is_empty() {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "No readable content could be extracted from the source"
+            )));
+        }
+
+        let final_title = extracted_title.unwrap_or_else(|| source.title.clone());
+        self.chunk_indexing
+            .index_source(
+                source.notebook_id,
+                source.id,
+                Some(&final_title),
+                source.link.as_deref(),
+                &content,
+            )
+            .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE sources
+            SET title = ?, content = ?, status = 'READY', updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            "#,
+        )
+        .bind(&final_title)
+        .bind(&content)
+        .bind(source.id)
+        .execute(&self.pool)
+        .await?;
+
+        let _ = touch_notebook_last_activity(&self.pool, source.notebook_id).await;
+        self.notebook_context.evict();
+
+        let owner_id: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT n.user_id FROM sources s JOIN notebooks n ON s.notebook_id = n.id WHERE s.id = ?",
+        )
+        .bind(source.id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(owner_id.map(|(id,)| id))
+    }
+
+    async fn process_source_summary(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
+        let source_id = job
+            .source_id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing source_id")))?;
+
+        let source: SourceRow = sqlx::query_as(
+            r#"
+            SELECT id, notebook_id, source_group_id, icon, title, content,
+                   is_converted_by_ai, summary, status, type, link, created_at, updated_at
+            FROM sources
+            WHERE id = ?
+            "#,
+        )
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
+
+        let summary = self.summarize_in_chunks(&source.content).await?;
+
+        sqlx::query(
+            "UPDATE sources SET summary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(&summary)
+        .bind(source.id)
+        .execute(&self.pool)
+        .await?;
+
+        let _ = touch_notebook_last_activity(&self.pool, source.notebook_id).await;
+        self.notebook_context.evict();
+        job.result = Some(summary);
+
+        let owner_id: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT n.user_id FROM sources s JOIN notebooks n ON s.notebook_id = n.id WHERE s.id = ?",
+        )
+        .bind(source.id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(owner_id.map(|(id,)| id))
+    }
+
+    async fn process_notebook_summary(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
+        let notebook_id = job
+            .notebook_id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing notebook_id")))?;
+
+        let context = self.notebook_context.get_context(notebook_id, 20).await;
+        if context.trim().is_empty() {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "No sources available or content not yet indexed"
+            )));
+        }
+
+        let summary_dto = self.summarize_notebook(&context).await?;
+        let topics_json = if summary_dto.topics.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&summary_dto.topics).ok()
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE notebooks
+            SET summary = ?, summary_topics = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            "#,
+        )
+        .bind(&summary_dto.summary)
+        .bind(&topics_json)
+        .bind(notebook_id)
+        .execute(&self.pool)
+        .await?;
+
+        job.result = Some(summary_dto.summary);
+        self.notebook_context.evict();
+
+        let owner_id: Option<(Uuid,)> =
+            sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
+                .bind(notebook_id)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        Ok(owner_id.map(|(id,)| id))
+    }
+
+    async fn summarize_in_chunks(&self, content: &str) -> AppResult<String> {
+        if content.trim().is_empty() {
+            return Ok(String::new());
+        }
+
+        let all_chunks = split_char_chunks(content, SUMMARY_CHUNK_SIZE);
+        let chunks = select_uniform_chunks(&all_chunks, self.summary_max_chunks);
+        if chunks.len() == 1 {
+            return self.call_summary_chat(&chunks[0]).await;
+        }
+
+        let parallelism = self.summary_parallelism.min(chunks.len()).max(1);
+        let started_at = Instant::now();
+        tracing::info!(
+            "Summarizing {} characters: {} chunks, {} selected, parallelism {}",
+            content.chars().count(),
+            all_chunks.len(),
+            chunks.len(),
+            parallelism
+        );
+
+        let results: Vec<AppResult<(usize, String)>> = stream::iter(chunks.into_iter().enumerate())
+            .map(|(idx, chunk)| async move {
+                let text = self.call_summary_chat(&chunk).await?;
+                Ok((idx, text))
+            })
+            .buffer_unordered(parallelism)
+            .collect()
+            .await;
+
+        let mut indexed = Vec::with_capacity(results.len());
+        for res in results {
+            indexed.push(res?);
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+
+        let intermediate: String = indexed
+            .into_iter()
+            .map(|(_, s)| format!("{s}\n\n"))
+            .collect();
+
+        let final_summary = self.call_summary_chat(&intermediate).await?;
+        tracing::info!(
+            "Source summary finished in {} ms",
+            started_at.elapsed().as_millis()
+        );
+        Ok(final_summary)
+    }
+
+    async fn call_summary_chat(&self, user_content: &str) -> AppResult<String> {
+        let resp = self
+            .ai
+            .complete(AiCompletionRequest {
+                messages: vec![
+                    AiMessage::system(SOURCE_SUMMARY_SYSTEM_PROMPT),
+                    AiMessage::user(user_content),
+                ],
+                tools: Vec::new(),
+                json_mode: false,
+            })
+            .await?;
+        Ok(resp.content)
+    }
+
+    async fn summarize_notebook(&self, context: &str) -> AppResult<NotebookSummaryDTO> {
+        let prompt_user = "Analyze the following materials and write a high-level summary that captures the central theme and core concepts of this subject matter:\n\n";
+        let prompt_user_final = "Analyze the following materials (which are partial summaries) and write a single, cohesive high-level summary that captures the central theme and core concepts of the entire subject matter:\n\n";
+
+        if context.chars().count() > SUMMARY_CHUNK_SIZE {
+            let mut intermediate = String::new();
+            for chunk in split_char_chunks(context, SUMMARY_CHUNK_SIZE) {
+                let partial: SummaryResponse = complete_structured(
+                    self.ai.as_ref(),
+                    Some(NOTEBOOK_SUMMARY_SYSTEM_PROMPT),
+                    &format!("{prompt_user}{chunk}"),
+                    SUMMARY_SCHEMA,
+                )
+                .await?;
+                if !partial.summary.is_empty() {
+                    intermediate.push_str(&partial.summary);
+                    intermediate.push_str("\n\n");
+                }
+            }
+
+            return complete_structured(
+                self.ai.as_ref(),
+                Some(NOTEBOOK_SUMMARY_TOPICS_SYSTEM_PROMPT),
+                &format!("{prompt_user_final}{intermediate}"),
+                NOTEBOOK_SUMMARY_SCHEMA,
+            )
+            .await;
+        }
+
+        complete_structured(
+            self.ai.as_ref(),
+            Some(NOTEBOOK_SUMMARY_TOPICS_SYSTEM_PROMPT),
+            &format!("{prompt_user}{context}"),
+            NOTEBOOK_SUMMARY_SCHEMA,
+        )
+        .await
+    }
+
+    async fn publish_completion(
+        &self,
+        job: &SourceJobRow,
+        job_type: SourceJobType,
+        owner_id: Option<Uuid>,
+    ) {
+        let Some(owner_id) = owner_id else {
+            return;
+        };
+        match job_type {
+            SourceJobType::Extract | SourceJobType::SourceSummary => {
+                let payload = self.source_event_payload(job, SourceStatus::Ready).await;
+                self.sse.publish(owner_id, "source.updated", &payload);
+            }
+            SourceJobType::NotebookSummary => {
+                if let Some(nb_id) = job.notebook_id {
+                    self.sse.publish(
+                        owner_id,
+                        "summary.updated",
+                        &json!({
+                            "notebookId": nb_id.to_string(),
+                            "summary": job.result.as_deref().unwrap_or("")
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn publish_failure(&self, job: &SourceJobRow, job_type: SourceJobType) {
+        if job_type == SourceJobType::NotebookSummary {
+            if let Some(nb_id) = job.notebook_id {
+                let owner_id: Option<(Uuid,)> =
+                    sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
+                        .bind(nb_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some((owner_id,)) = owner_id {
+                    self.sse.publish(
+                        owner_id,
+                        "summary.updated",
+                        &json!({
+                            "notebookId": nb_id.to_string(),
+                            "summary": ""
+                        }),
+                    );
+                }
+            }
+            return;
+        }
+
+        if let Some(source_id) = job.source_id {
+            let owner_id: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT n.user_id FROM sources s JOIN notebooks n ON s.notebook_id = n.id WHERE s.id = ?",
+            )
+            .bind(source_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            if let Some((owner_id,)) = owner_id {
+                let payload = self.source_event_payload(job, SourceStatus::Failed).await;
+                self.sse.publish(owner_id, "source.updated", &payload);
+            }
+        }
+    }
+
+    async fn source_event_payload(
+        &self,
+        job: &SourceJobRow,
+        fallback_status: SourceStatus,
+    ) -> serde_json::Value {
+        let status = if let Some(sid) = job.source_id {
+            sqlx::query_scalar::<_, String>("SELECT status FROM sources WHERE id = ?")
+                .bind(sid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| SourceStatus::from_db_str(&s))
+                .unwrap_or(fallback_status)
+        } else {
+            fallback_status
+        };
+
+        json!({
+            "notebookId": job.notebook_id.map(|u| u.to_string()).unwrap_or_default(),
+            "sourceId": job.source_id.map(|u| u.to_string()).unwrap_or_default(),
+            "status": status.to_string(),
+            "summary": job.result.as_deref().unwrap_or(""),
+            "error": job.error_message.as_deref().unwrap_or(""),
+        })
+    }
+}
+
+fn split_char_chunks(content: &str, chunk_size: usize) -> Vec<String> {
+    let chars: Vec<char> = content.chars().collect();
+    chars
+        .chunks(chunk_size.max(1))
+        .map(|slice| slice.iter().collect())
+        .collect()
+}
+
+fn select_uniform_chunks(chunks: &[String], max_chunks: usize) -> Vec<String> {
+    if max_chunks == 0 || chunks.len() <= max_chunks {
+        return chunks.to_vec();
+    }
+    if max_chunks == 1 {
+        return vec![chunks[0].clone()];
+    }
+    let mut selected = Vec::with_capacity(max_chunks);
+    for i in 0..max_chunks {
+        let idx = ((i as f64) * ((chunks.len() - 1) as f64) / ((max_chunks - 1) as f64)).round()
+            as usize;
+        selected.push(chunks[idx.min(chunks.len() - 1)].clone());
+    }
+    selected
+}

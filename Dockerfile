@@ -1,33 +1,31 @@
-FROM gradle:jdk25-noble AS builder
-WORKDIR /builder
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /app
 
-COPY gradlew build.gradle.kts settings.gradle.kts ./
-COPY gradle/ gradle/
-RUN ./gradlew dependencies --no-daemon
+# Cache dependency compilation
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && \
+    echo "fn main() {}" > src/main.rs && \
+    touch src/lib.rs && \
+    cargo build --release --locked && \
+    rm -rf src
 
+# Build the actual binary
+COPY migrations/ migrations/
 COPY src/ src/
-RUN ./gradlew bootJar --no-daemon
+RUN touch src/lib.rs src/main.rs && \
+    cargo build --release --locked
 
-FROM bellsoft/liberica-openjre-debian:25-cds
+FROM debian:bookworm-slim AS runtime
 WORKDIR /application
 
-COPY --from=builder /builder/build/libs/*.jar core.jar
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --system --uid 1001 --create-home appuser
 
-RUN java --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow \
-    -XX:+UseCompactObjectHeaders \
-    -XX:AOTCacheOutput=app.aot \
-    -Dspring.context.exit=onRefresh \
-    -Dspring.jpa.hibernate.ddl-auto=none \
-    -jar core.jar
+COPY --from=builder /app/target/release/escruta-core /application/escruta-core
+RUN chown -R appuser:appuser /application
 
+USER appuser
 EXPOSE 8080
-ENTRYPOINT ["java", \
-    "--enable-native-access=ALL-UNNAMED", \
-    "--sun-misc-unsafe-memory-access=allow", \
-    "-XX:+UseCompactObjectHeaders", \
-    "-XX:MaxRAMPercentage=75", \
-    "-XX:+ExitOnOutOfMemoryError", \
-    "-XX:+HeapDumpOnOutOfMemoryError", \
-    "-XX:HeapDumpPath=/tmp", \
-    "-XX:AOTCache=app.aot", \
-    "-jar", "core.jar"]
+ENTRYPOINT ["/application/escruta-core"]

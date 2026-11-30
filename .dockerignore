@@ -1,10 +1,11 @@
-.gradle/
-build/
+target/
 .git/
 .gitattributes
 .gitignore
+.env
+.env.*
 README.md
 AGENTS.md
 *.md
 .idea/
-*.iml
+.vscode/
