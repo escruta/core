@@ -6,7 +6,7 @@ use crate::models::{
 };
 use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, AiProvider};
 use crate::services::chunk_indexing::ChunkIndexingService;
-use crate::services::helper::HelperClient;
+use crate::services::extractor::ContentExtractor;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::sse_notifications::SseNotificationService;
 use crate::services::touch_notebook_last_activity;
@@ -67,7 +67,7 @@ const NOTEBOOK_SUMMARY_SCHEMA: &str = r#"{"summary": "string", "topics": ["strin
 #[derive(Clone)]
 pub struct SourceJobService {
     pool: MySqlPool,
-    helper: Arc<dyn HelperClient>,
+    extractor: Arc<dyn ContentExtractor>,
     chunk_indexing: ChunkIndexingService,
     notebook_context: NotebookContextService,
     ai: Arc<dyn AiProvider>,
@@ -81,7 +81,7 @@ impl SourceJobService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: MySqlPool,
-        helper: Arc<dyn HelperClient>,
+        extractor: Arc<dyn ContentExtractor>,
         chunk_indexing: ChunkIndexingService,
         notebook_context: NotebookContextService,
         ai: Arc<dyn AiProvider>,
@@ -90,7 +90,7 @@ impl SourceJobService {
     ) -> Self {
         Self {
             pool,
-            helper,
+            extractor,
             chunk_indexing,
             notebook_context,
             ai,
@@ -406,10 +406,10 @@ impl SourceJobService {
                 )));
             }
             let fname = job.file_name.as_deref().unwrap_or("upload.bin");
-            let resp = self.helper.extract_file(path, fname).await?;
+            let resp = self.extractor.extract_file(path, fname).await?;
             (None, resp.content.unwrap_or_default())
         } else if let Some(link) = source.link.as_deref().filter(|l| !l.trim().is_empty()) {
-            let resp = self.helper.extract_url(link).await?;
+            let resp = self.extractor.extract_url(link).await?;
             (resp.title, resp.content.unwrap_or_default())
         } else {
             (Some(source.title.clone()), source.content.clone())

@@ -5,7 +5,7 @@ use crate::services::chat_message::ChatMessageService;
 use crate::services::chunk_indexing::ChunkIndexingService;
 use crate::services::email::EmailSender;
 use crate::services::example_questions::ExampleQuestionService;
-use crate::services::helper::HelperClient;
+use crate::services::extractor::ContentExtractor;
 use crate::services::learning_memory::LearningMemoryService;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::rate_limit::RateLimitService;
@@ -26,7 +26,7 @@ pub struct AppState {
     pub redis: ConnectionManager,
     pub prometheus: PrometheusHandle,
     pub ai: Arc<dyn AiProvider>,
-    pub helper: Arc<dyn HelperClient>,
+    pub extractor: Arc<dyn ContentExtractor>,
     pub email_sender: Arc<dyn EmailSender>,
     pub token_service: TokenService,
     pub rate_limit: RateLimitService,
@@ -49,7 +49,7 @@ impl AppState {
         redis: ConnectionManager,
         prometheus: PrometheusHandle,
         ai: Arc<dyn AiProvider>,
-        helper: Arc<dyn HelperClient>,
+        extractor: Arc<dyn ContentExtractor>,
         email_sender: Arc<dyn EmailSender>,
     ) -> Self {
         let token_service = TokenService::new(redis.clone(), &config);
@@ -73,7 +73,7 @@ impl AppState {
         let chat_messages = ChatMessageService::new(pool.clone());
         let source_jobs = SourceJobService::new(
             pool.clone(),
-            helper.clone(),
+            extractor.clone(),
             chunk_indexing.clone(),
             notebook_context.clone(),
             ai.clone(),
@@ -96,7 +96,7 @@ impl AppState {
             redis,
             prometheus,
             ai,
-            helper,
+            extractor,
             email_sender,
             token_service,
             rate_limit,

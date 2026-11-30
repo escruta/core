@@ -4,7 +4,7 @@ use escruta_core::metrics::init_metrics;
 use escruta_core::routes::build_router;
 use escruta_core::services::ai::OpenAiProvider;
 use escruta_core::services::email::SmtpEmailService;
-use escruta_core::services::helper::HttpHelperService;
+use escruta_core::services::extractor::NativeContentExtractor;
 use escruta_core::state::AppState;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
         escruta_core::services::ai::build_completions_url(&config.ai_base_url),
         config.ai_model
     );
-    let helper = Arc::new(HttpHelperService::new(&config)?);
+    let extractor = Arc::new(NativeContentExtractor::new()?);
     let email_sender = Arc::new(SmtpEmailService::new(&config));
 
     let port = config.port;
@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         redis,
         prometheus,
         ai,
-        helper,
+        extractor,
         email_sender,
     );
 

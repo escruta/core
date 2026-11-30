@@ -31,8 +31,6 @@ pub struct AppConfig {
     pub mail_from: String,
     pub mail_log_code: bool,
     pub mail_health_enabled: bool,
-    pub helper_url: String,
-    pub helper_api_key: String,
     pub uploads_dir: PathBuf,
     pub jobs_max_concurrency: usize,
     pub jobs_summary_parallelism: usize,
@@ -83,8 +81,6 @@ impl AppConfig {
             mail_from: env_string("ESCRUTA_MAIL_FROM", "noreply@escruta.com"),
             mail_log_code: env_bool("ESCRUTA_MAIL_LOG_CODE", true),
             mail_health_enabled: env_bool("ESCRUTA_MAIL_HEALTH_ENABLED", false),
-            helper_url: env_string("ESCRUTA_HELPER_URL", "http://localhost:8000"),
-            helper_api_key: env_string("ESCRUTA_HELPER_API_KEY", ""),
             uploads_dir: env::var("ESCRUTA_UPLOADS_DIR")
                 .ok()
                 .filter(|s| !s.trim().is_empty())

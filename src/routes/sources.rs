@@ -5,7 +5,7 @@ use crate::models::{
     SourceStatus, SourceSummaryRow, SourceTextCreationDTO, SourceType, SourceUpdateDTO,
     SourceWithContentDTO, SummaryResponse,
 };
-use crate::services::helper::is_supported_file_type;
+use crate::services::extractor::is_supported_file_type;
 use crate::services::touch_notebook_last_activity;
 use crate::state::AppState;
 use axum::extract::{Multipart, Query, State};
@@ -131,11 +131,14 @@ async fn create_source_url(
         return Err(AppError::validation(&[("link", "must be a valid HTTPS URL")]));
     }
 
-    let source_type = if YOUTUBE_URL.is_match(&dto.link) {
-        SourceType::YoutubeVideo
-    } else {
-        SourceType::Website
-    };
+    if YOUTUBE_URL.is_match(dto.link.trim()) {
+        return Err(AppError::validation(&[(
+            "link",
+            "YouTube URLs are not supported",
+        )]));
+    }
+
+    let source_type = SourceType::Website;
     let group_id = resolve_source_group(&state.pool, notebook_id, dto.group_id).await?;
     let id = Uuid::now_v7();
     let now = Utc::now().naive_utc();
@@ -267,9 +270,12 @@ async fn upload_source(
         .ok_or_else(|| AppError::BadRequest("Title cannot be empty".to_string()))?;
 
     if !is_supported_file_type(content_type.as_deref(), file_name.as_deref()) {
-        return Err(AppError::Internal(anyhow::anyhow!(
-            "Unsupported file type: {:?}",
-            content_type
+        return Err(AppError::BadRequest(format!(
+            "Unsupported file type: {}",
+            file_name
+                .as_deref()
+                .or(content_type.as_deref())
+                .unwrap_or("unknown")
         )));
     }
 

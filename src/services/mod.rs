@@ -6,7 +6,7 @@ pub mod chat_message;
 pub mod chunk_indexing;
 pub mod email;
 pub mod example_questions;
-pub mod helper;
+pub mod extractor;
 pub mod learning_memory;
 pub mod math_eval;
 pub mod notebook_context;

@@ -16,7 +16,7 @@ use escruta_core::services::ai::{
     AiToolCall,
 };
 use escruta_core::services::email::EmailSender;
-use escruta_core::services::helper::HelperClient;
+use escruta_core::services::extractor::ContentExtractor;
 use escruta_core::state::AppState;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
@@ -52,12 +52,12 @@ impl EmailSender for MockEmailSender {
 }
 
 #[derive(Default)]
-struct MockHelperClient {
+struct MockContentExtractor {
     extract_responses: Mutex<HashMap<String, ExtractorResponse>>,
 }
 
 #[async_trait]
-impl HelperClient for MockHelperClient {
+impl ContentExtractor for MockContentExtractor {
     async fn extract_file(&self, _file_path: &Path, filename: &str) -> AppResult<ExtractorResponse> {
         Ok(self
             .extract_responses
@@ -171,7 +171,7 @@ struct TestEnv {
     state: AppState,
     email: Arc<MockEmailSender>,
     ai: Arc<MockAiProvider>,
-    helper: Arc<MockHelperClient>,
+    extractor: Arc<MockContentExtractor>,
 }
 
 async fn setup_test_env() -> TestEnv {
@@ -232,7 +232,7 @@ async fn setup_test_env() -> TestEnv {
         .expect("Redis must be reachable for integration tests");
 
     let ai = Arc::new(MockAiProvider::default());
-    let helper = Arc::new(MockHelperClient::default());
+    let extractor = Arc::new(MockContentExtractor::default());
     let email = Arc::new(MockEmailSender::default());
     let prometheus = init_metrics();
 
@@ -242,7 +242,7 @@ async fn setup_test_env() -> TestEnv {
         redis,
         prometheus,
         ai.clone(),
-        helper.clone(),
+        extractor.clone(),
         email.clone(),
     );
     let app = build_router(state.clone());
@@ -252,7 +252,7 @@ async fn setup_test_env() -> TestEnv {
         state,
         email,
         ai,
-        helper,
+        extractor,
     }
 }
 
@@ -870,8 +870,8 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Create YouTube URL source and verify JSON type is "YouTube Video"
-    let (status, body) = send_json(
+    // Verify YouTube URLs are rejected
+    let (status, _) = send_json(
         &env.app,
         Method::POST,
         &format!("/notebooks/{nb_id}/sources"),
@@ -879,10 +879,21 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
         Some(json!({ "link": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" })),
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Create Website URL source and verify JSON type is "Website"
+    let (status, body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources"),
+        Some(&token_a),
+        Some(json!({ "link": "https://example.com/quantum-notes" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["type"],
-        "YouTube Video"
+        "Website"
     );
 
     // Exercise multi-round agentic tool calling in /chat (searchExactMatch + calculate)
@@ -1326,8 +1337,8 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     let sg: StudyGuideResponse = serde_json::from_value(sg_json).unwrap();
     assert_eq!(sg.key_concepts.len(), 1);
 
-    // Suppress unused helper warning
-    let _ = &env.helper;
+    // Suppress unused extractor warning
+    let _ = &env.extractor;
     let _ = &env.state;
 }
 
@@ -1418,8 +1429,31 @@ async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 3. Multipart file upload -> extract job -> READY -> source summary & notebook summary & example questions
+    // 3. Reject unsupported audio upload (.mp3), then test valid multipart upload -> extract job -> READY
     let boundary = "----EscrutaTestBoundary";
+    let audio_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+         Lecture Audio\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"lecture.mp3\"\r\n\
+         Content-Type: audio/mpeg\r\n\r\n\
+         ID3fakeaudio\r\n\
+         --{boundary}--\r\n"
+    );
+    let audio_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/notebooks/{nb1_id}/sources/upload"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(audio_body))
+        .unwrap();
+    let audio_resp = env.app.clone().oneshot(audio_req).await.unwrap();
+    assert_eq!(audio_resp.status(), StatusCode::BAD_REQUEST);
+
     let multipart_body = format!(
         "--{boundary}\r\n\
          Content-Disposition: form-data; name=\"title\"\r\n\r\n\

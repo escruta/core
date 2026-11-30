@@ -133,15 +133,13 @@ impl fmt::Display for SourceStatus {
     }
 }
 
-/// Note: In JSON, `SourceType` serializes using its display string (`"Website"`, `"YouTube Video"`,
+/// Note: In JSON, `SourceType` serializes using its display string (`"Website"`,
 /// `"File"`, `"Text"`), matching Jackson `@JsonValue`, whereas in MariaDB it is stored as
-/// `'WEBSITE'`, `'YOUTUBE_VIDEO'`, `'FILE'`, `'TEXT'`.
+/// `'WEBSITE'`, `'FILE'`, `'TEXT'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceType {
     #[serde(rename = "Website", alias = "WEBSITE")]
     Website,
-    #[serde(rename = "YouTube Video", alias = "YOUTUBE_VIDEO")]
-    YoutubeVideo,
     #[serde(rename = "File", alias = "FILE")]
     File,
     #[serde(rename = "Text", alias = "TEXT")]
@@ -152,7 +150,6 @@ impl SourceType {
     pub fn as_db_str(self) -> &'static str {
         match self {
             SourceType::Website => "WEBSITE",
-            SourceType::YoutubeVideo => "YOUTUBE_VIDEO",
             SourceType::File => "FILE",
             SourceType::Text => "TEXT",
         }
@@ -161,7 +158,6 @@ impl SourceType {
     pub fn from_db_str(s: &str) -> Option<Self> {
         match s {
             "WEBSITE" => Some(SourceType::Website),
-            "YOUTUBE_VIDEO" => Some(SourceType::YoutubeVideo),
             "FILE" => Some(SourceType::File),
             "TEXT" => Some(SourceType::Text),
             _ => None,
@@ -171,7 +167,6 @@ impl SourceType {
     pub fn as_json_str(self) -> &'static str {
         match self {
             SourceType::Website => "Website",
-            SourceType::YoutubeVideo => "YouTube Video",
             SourceType::File => "File",
             SourceType::Text => "Text",
         }
@@ -180,7 +175,7 @@ impl SourceType {
 
 impl fmt::Display for SourceType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Matches Java enum .toString() used in agent prompts (WEBSITE, YOUTUBE_VIDEO, FILE, TEXT)
+        // Matches Java enum .toString() used in agent prompts (WEBSITE, FILE, TEXT)
         f.write_str(self.as_db_str())
     }
 }

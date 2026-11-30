@@ -3,16 +3,15 @@
 This is the core engine of the Escruta research assistant platform. Built with Rust, Axum, Tokio, and SQLx, it handles the
 business logic, document processing, AI orchestration, and persistent storage for your research data.
 
-Built with Rust (edition 2024), Axum, Tokio, SQLx (MariaDB), Redis, reqwest, and lettre.
+Built with Rust (edition 2024), Axum, Tokio, SQLx (MariaDB), Redis, reqwest, lettre, pdf_oxide, office_oxide, trafilatura, and htmd.
 
 ## Getting Started
 
 ### Prerequisites
 
-- Rust toolchain (1.85+ / edition 2024).
+- Rust toolchain (1.88+ / edition 2024).
 - Docker (for MariaDB and Redis).
 - An OpenAI-compatible API.
-- Escruta Helper service running (see [Escruta Helper](https://github.com/escruta/helper)).
 
 > [!NOTE]
 > Spin up all infrastructure dependencies with a single command:
@@ -63,8 +62,6 @@ keep full compatibility with the previous Spring Boot backend, including JDBC-fo
 | `ESCRUTA_MAIL_SMTP_AUTH`                      | Enable SMTP auth                                       | `true`                                  |
 | `ESCRUTA_MAIL_SMTP_STARTTLS`                  | Enable SMTP STARTTLS                                   | `true`                                  |
 | `ESCRUTA_MAIL_FROM`                           | Sender address for verification emails                 | `noreply@escruta.com`                   |
-| `ESCRUTA_HELPER_URL`                          | Helper service URL (content extraction)                | `http://localhost:8000`                 |
-| `ESCRUTA_HELPER_API_KEY`                      | Internal API Key for the Helper                        | (Required)                              |
 | `ESCRUTA_UPLOADS_DIR`                         | Temporary directory for uploaded files                 | `<tmpdir>/escruta-uploads`              |
 | `ESCRUTA_SSE_HEARTBEAT_MS`                    | SSE heartbeat interval in milliseconds                 | `25000`                                 |
 | `RUST_LOG`                                    | Tracing log filter (e.g. `info`, `escruta_core=debug`) | `info`                                  |
@@ -98,7 +95,7 @@ so existing deployments upgrade seamlessly.
 ## Testing
 
 Integration tests run against a dedicated MariaDB database (`escruta_test`) and local Redis (`localhost:6379`) with
-in-process mocks for AI, Helper, and SMTP providers.
+in-process mocks for AI, content extraction, and SMTP providers.
 
 ### Prerequisites
 
