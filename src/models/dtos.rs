@@ -523,30 +523,6 @@ pub struct ExtractorResponse {
     pub content: Option<String>,
 }
 
-// ======================== Search DTOs ========================
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchRequest {
-    pub query: String,
-    pub max_results: i32,
-    pub notebook_id: Uuid,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchResult {
-    pub title: String,
-    pub link: String,
-    pub snippet: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchResponse {
-    pub results: Vec<SearchResult>,
-}
-
 // ======================== Chat & Conversation DTOs ========================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -9,7 +9,6 @@ pub mod note_groups;
 pub mod notebooks;
 pub mod notes;
 pub mod notifications;
-pub mod search;
 pub mod sessions;
 pub mod source_groups;
 pub mod sources;
@@ -49,7 +48,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(chat::router())
         .merge(tools::router())
         .merge(learning_memory::router())
-        .merge(search::router())
         .merge(notifications::router())
         .fallback(|| async { AppError::NotFound(None) })
         .layer(middleware::from_fn(http_metrics_middleware))

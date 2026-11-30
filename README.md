@@ -63,7 +63,7 @@ keep full compatibility with the previous Spring Boot backend, including JDBC-fo
 | `ESCRUTA_MAIL_SMTP_AUTH`                      | Enable SMTP auth                                       | `true`                                  |
 | `ESCRUTA_MAIL_SMTP_STARTTLS`                  | Enable SMTP STARTTLS                                   | `true`                                  |
 | `ESCRUTA_MAIL_FROM`                           | Sender address for verification emails                 | `noreply@escruta.com`                   |
-| `ESCRUTA_HELPER_URL`                          | Helper service URL (search + extract)                  | `http://localhost:8000`                 |
+| `ESCRUTA_HELPER_URL`                          | Helper service URL (content extraction)                | `http://localhost:8000`                 |
 | `ESCRUTA_HELPER_API_KEY`                      | Internal API Key for the Helper                        | (Required)                              |
 | `ESCRUTA_UPLOADS_DIR`                         | Temporary directory for uploaded files                 | `<tmpdir>/escruta-uploads`              |
 | `ESCRUTA_SSE_HEARTBEAT_MS`                    | SSE heartbeat interval in milliseconds                 | `25000`                                 |

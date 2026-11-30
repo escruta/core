@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
         escruta_core::services::ai::build_completions_url(&config.ai_base_url),
         config.ai_model
     );
-    let helper = Arc::new(HttpHelperService::new(pool.clone(), &config)?);
+    let helper = Arc::new(HttpHelperService::new(&config)?);
     let email_sender = Arc::new(SmtpEmailService::new(&config));
 
     let port = config.port;

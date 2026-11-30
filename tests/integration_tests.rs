@@ -8,8 +8,7 @@ use escruta_core::error::AppResult;
 use escruta_core::metrics::init_metrics;
 use escruta_core::models::{
     DetailLevel, Difficulty, ExtractorResponse, Flashcard, FlashcardsResponse, GenerationOptions,
-    JobType, MindMapBranch, MindMapResponse, Question, QuestionnaireResponse, SearchResponse,
-    SearchResult, StudyGuideResponse,
+    JobType, MindMapBranch, MindMapResponse, Question, QuestionnaireResponse, StudyGuideResponse,
 };
 use escruta_core::routes::build_router;
 use escruta_core::services::ai::{
@@ -55,22 +54,10 @@ impl EmailSender for MockEmailSender {
 #[derive(Default)]
 struct MockHelperClient {
     extract_responses: Mutex<HashMap<String, ExtractorResponse>>,
-    search_results: Mutex<Vec<SearchResult>>,
 }
 
 #[async_trait]
 impl HelperClient for MockHelperClient {
-    async fn search(
-        &self,
-        _query: &str,
-        _max_results: i32,
-        _notebook_id: Uuid,
-    ) -> AppResult<SearchResponse> {
-        Ok(SearchResponse {
-            results: self.search_results.lock().clone(),
-        })
-    }
-
     async fn extract_file(&self, _file_path: &Path, filename: &str) -> AppResult<ExtractorResponse> {
         Ok(self
             .extract_responses
@@ -1345,7 +1332,7 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
 }
 
 #[tokio::test]
-async fn remaining_endpoints_upload_summaries_conversations_search_sse_and_recovery() {
+async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
     let env = setup_test_env().await;
     let (_, token) = register_user(&env, "Full Coverage User").await;
 
@@ -1663,40 +1650,7 @@ async fn remaining_endpoints_upload_summaries_conversations_search_sse_and_recov
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // 5. Search endpoint validation & happy path
-    env.helper.search_results.lock().push(SearchResult {
-        title: "Quantum Wiki".to_string(),
-        link: "https://example.org/quantum".to_string(),
-        snippet: "Overview of quantum entanglement".to_string(),
-    });
-    let (status, body) = send_json(
-        &env.app,
-        Method::POST,
-        "/search",
-        Some(&token),
-        Some(json!({ "query": "quantum", "maxResults": 5, "notebookId": nb1_id })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["results"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-
-    let (status, _) = send_json(
-        &env.app,
-        Method::POST,
-        "/search",
-        Some(&token),
-        Some(json!({ "query": "quantum", "maxResults": 99, "notebookId": nb1_id })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // 6. Tools latest returns empty 200 OK when none exist
+    // 5. Tools latest returns empty 200 OK when none exist
     let (status, body) = send_json(
         &env.app,
         Method::GET,
@@ -1708,12 +1662,12 @@ async fn remaining_endpoints_upload_summaries_conversations_search_sse_and_recov
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
 
-    // 7. Re-running migrations on an already-migrated DB is idempotent
+    // 6. Re-running migrations on an already-migrated DB is idempotent
     db::run_migrations(&env.state.pool)
         .await
         .expect("run_migrations must be idempotent");
 
-    // 8. Delete user account cascades and invalidates token
+    // 7. Delete user account cascades and invalidates token
     let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
