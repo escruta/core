@@ -134,7 +134,7 @@ impl fmt::Display for SourceStatus {
 }
 
 /// Note: In JSON, `SourceType` serializes using its display string (`"Website"`,
-/// `"File"`, `"Text"`), matching Jackson `@JsonValue`, whereas in MariaDB it is stored as
+/// `"File"`, `"Text"`), matching Jackson `@JsonValue`, whereas in SurrealDB it is stored as
 /// `'WEBSITE'`, `'FILE'`, `'TEXT'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceType {

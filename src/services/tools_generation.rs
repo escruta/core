@@ -1,12 +1,14 @@
 use crate::config::AppConfig;
+use crate::db::{record_id_to_uuid, rid, take_count, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DetailLevel, Difficulty, FlashcardsResponse, GenerationJobResponse, GenerationJobRow,
-    GenerationOptions, GenerationRequest, JobStatus, JobType, MindMapBranch, MindMapResponse,
-    QuestionnaireResponse, SourceChunkRow, SourceRow, StudyGuideResponse, VALID_QUESTION_TYPES,
-    VALID_STUDY_GUIDE_SECTIONS,
+    DbGenerationJob, DbSource, DbSourceChunk, DetailLevel, Difficulty, FlashcardsResponse,
+    GenerationJobResponse, GenerationJobRow, GenerationOptions, GenerationRequest, JobStatus,
+    JobType, MindMapBranch, MindMapResponse, QuestionnaireResponse, SourceChunkRow, SourceRow,
+    StudyGuideResponse, VALID_QUESTION_TYPES, VALID_STUDY_GUIDE_SECTIONS,
 };
 use crate::services::ai::{complete_structured, AiProvider};
+use crate::services::is_user_notebook_owner;
 use crate::services::learning_memory::LearningMemoryService;
 use crate::services::notebook_context::{NotebookContextService, DEFAULT_QUERY};
 use crate::services::retrieval::RetrievalService;
@@ -16,9 +18,9 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use regex::Regex;
 use serde_json::json;
-use sqlx::{MySql, MySqlPool, QueryBuilder};
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
+use surrealdb::types::RecordId;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -72,7 +74,7 @@ struct GeneratedArtifact {
 
 #[derive(Clone)]
 pub struct ToolsGenerationService {
-    pool: MySqlPool,
+    db: Db,
     retrieval: RetrievalService,
     notebook_context: NotebookContextService,
     learning_memory: LearningMemoryService,
@@ -84,7 +86,7 @@ pub struct ToolsGenerationService {
 impl ToolsGenerationService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        pool: MySqlPool,
+        db: Db,
         retrieval: RetrievalService,
         notebook_context: NotebookContextService,
         learning_memory: LearningMemoryService,
@@ -93,7 +95,7 @@ impl ToolsGenerationService {
         config: &AppConfig,
     ) -> Self {
         Self {
-            pool,
+            db,
             retrieval,
             notebook_context,
             learning_memory,
@@ -109,13 +111,7 @@ impl ToolsGenerationService {
         user_id: Uuid,
         request: &GenerationRequest,
     ) -> AppResult<GenerationJobRow> {
-        let owns: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ? AND user_id = ?")
-                .bind(notebook_id)
-                .bind(user_id)
-                .fetch_one(&self.pool)
-                .await?;
-        if owns.0 == 0 {
+        if !is_user_notebook_owner(&self.db, notebook_id, user_id).await? {
             return Err(AppError::status(StatusCode::NOT_FOUND, "Notebook not found"));
         }
 
@@ -127,18 +123,24 @@ impl ToolsGenerationService {
             ));
         }
 
-        let active_count: (i64,) = sqlx::query_as(
-            r#"
-            SELECT COUNT(*) FROM generation_jobs
-            WHERE notebook_id = ? AND user_id = ? AND status IN ('PENDING', 'PROCESSING')
-            "#,
-        )
-        .bind(notebook_id)
-        .bind(user_id)
-        .fetch_one(&self.pool)
-        .await?;
+        let mut active_res = self
+            .db
+            .query(
+                r#"
+                SELECT count() FROM generation_jobs
+                WHERE notebook = $notebook
+                  AND user = $user
+                  AND status IN ['PENDING', 'PROCESSING']
+                GROUP ALL
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("user", rid("users", user_id)))
+            .await?
+            .check()?;
+        let active_count = take_count(&mut active_res, 0)?;
 
-        if active_count.0 >= MAX_ACTIVE_JOBS_PER_NOTEBOOK {
+        if active_count >= MAX_ACTIVE_JOBS_PER_NOTEBOOK {
             return Err(AppError::status(
                 StatusCode::CONFLICT,
                 "Too many tool generations are currently running in this notebook",
@@ -166,31 +168,41 @@ impl ToolsGenerationService {
         let job_id = Uuid::now_v7();
         let now = Utc::now();
 
-        sqlx::query(
-            r#"
-            INSERT INTO generation_jobs (
-                id, notebook_id, user_id, type, title, has_custom_title, status,
-                options, version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, 0, ?, ?)
-            "#,
-        )
-        .bind(job_id)
-        .bind(notebook_id)
-        .bind(user_id)
-        .bind(request.job_type.as_db_str())
-        .bind(&initial_title)
-        .bind(has_custom_title)
-        .bind(&options_json)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        let _ = touch_notebook_last_activity(&self.pool, notebook_id).await;
-
-        let saved = self
-            .find_by_id(job_id)
+        let mut create_res = self
+            .db
+            .query(
+                r#"
+                CREATE ONLY $id CONTENT {
+                    notebook: $notebook,
+                    user: $user,
+                    job_type: $job_type,
+                    title: $title,
+                    has_custom_title: $has_custom_title,
+                    status: 'PENDING',
+                    options: $options,
+                    version: 0,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN AFTER
+                "#,
+            )
+            .bind(("id", rid("generation_jobs", job_id)))
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("user", rid("users", user_id)))
+            .bind(("job_type", request.job_type.as_db_str().to_string()))
+            .bind(("title", initial_title))
+            .bind(("has_custom_title", has_custom_title))
+            .bind(("options", options_json))
+            .bind(("now", now))
             .await?
+            .check()?;
+
+        let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
+
+        let saved = create_res
+            .take::<Option<DbGenerationJob>>(0)?
+            .map(GenerationJobRow::try_from)
+            .transpose()?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to load created job")))?;
 
         self.publish_event(&saved, user_id, notebook_id);
@@ -233,25 +245,33 @@ impl ToolsGenerationService {
         let options_json = serde_json::to_string(&normalized).ok();
         let now = Utc::now();
 
-        sqlx::query(
-            r#"
-            UPDATE generation_jobs
-            SET status = 'PENDING', result = NULL, error_message = NULL, completed_at = NULL,
-                options = ?, updated_at = ?, version = version + 1
-            WHERE id = ?
-            "#,
-        )
-        .bind(&options_json)
-        .bind(now)
-        .bind(job_id)
-        .execute(&self.pool)
-        .await?;
-
-        let _ = touch_notebook_last_activity(&self.pool, notebook_id).await;
-
-        let saved = self
-            .find_by_id(job_id)
+        let mut res = self
+            .db
+            .query(
+                r#"
+                UPDATE ONLY $id
+                SET status = 'PENDING',
+                    result = NONE,
+                    error_message = NONE,
+                    completed_at = NONE,
+                    options = $options,
+                    updated_at = $now,
+                    version = version + 1
+                RETURN AFTER
+                "#,
+            )
+            .bind(("id", rid("generation_jobs", job_id)))
+            .bind(("options", options_json))
+            .bind(("now", now))
             .await?
+            .check()?;
+
+        let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
+
+        let saved = res
+            .take::<Option<DbGenerationJob>>(0)?
+            .map(GenerationJobRow::try_from)
+            .transpose()?
             .ok_or_else(|| AppError::status(StatusCode::NOT_FOUND, "Generation job not found"))?;
 
         self.publish_event(&saved, user_id, notebook_id);
@@ -273,22 +293,30 @@ impl ToolsGenerationService {
         let normalized = normalize_title(Some(title), job_type.default_title());
         let now = Utc::now();
 
-        sqlx::query(
-            r#"
-            UPDATE generation_jobs
-            SET title = ?, has_custom_title = true, updated_at = ?, version = version + 1
-            WHERE id = ?
-            "#,
-        )
-        .bind(&normalized)
-        .bind(now)
-        .bind(job_id)
-        .execute(&self.pool)
-        .await?;
+        let mut res = self
+            .db
+            .query(
+                r#"
+                UPDATE ONLY $id
+                SET title = $title,
+                    has_custom_title = true,
+                    updated_at = $now,
+                    version = version + 1
+                RETURN AFTER
+                "#,
+            )
+            .bind(("id", rid("generation_jobs", job_id)))
+            .bind(("title", normalized))
+            .bind(("now", now))
+            .await?
+            .check()?;
 
-        let _ = touch_notebook_last_activity(&self.pool, notebook_id).await;
+        let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
 
-        let saved = self.find_by_id(job_id).await?;
+        let saved = res
+            .take::<Option<DbGenerationJob>>(0)?
+            .map(GenerationJobRow::try_from)
+            .transpose()?;
         if let Some(ref s) = saved {
             self.publish_event(s, user_id, notebook_id);
         }
@@ -304,12 +332,13 @@ impl ToolsGenerationService {
         let Some(job) = self.get_job(notebook_id, job_id, user_id).await? else {
             return Ok(false);
         };
-        sqlx::query("DELETE FROM generation_jobs WHERE id = ?")
-            .bind(job_id)
-            .execute(&self.pool)
-            .await?;
+        self.db
+            .query("DELETE $id RETURN NONE")
+            .bind(("id", rid("generation_jobs", job_id)))
+            .await?
+            .check()?;
 
-        let _ = touch_notebook_last_activity(&self.pool, notebook_id).await;
+        let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
         self.publish_deleted_event(job_id, &job.r#type, user_id, notebook_id);
         Ok(true)
     }
@@ -320,20 +349,16 @@ impl ToolsGenerationService {
         job_id: Uuid,
         user_id: Uuid,
     ) -> AppResult<Option<GenerationJobRow>> {
-        let row = sqlx::query_as::<_, GenerationJobRow>(
-            r#"
-            SELECT id, notebook_id, user_id, type, title, has_custom_title, status,
-                   options, result, error_message, version, created_at, updated_at, completed_at
-            FROM generation_jobs
-            WHERE id = ? AND notebook_id = ? AND user_id = ?
-            "#,
-        )
-        .bind(job_id)
-        .bind(notebook_id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        let mut res = self
+            .db
+            .query("SELECT * FROM ONLY $id WHERE notebook = $notebook AND user = $user")
+            .bind(("id", rid("generation_jobs", job_id)))
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("user", rid("users", user_id)))
+            .await?
+            .check()?;
+        let row: Option<DbGenerationJob> = res.take(0)?;
+        row.map(GenerationJobRow::try_from).transpose()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -358,34 +383,37 @@ impl ToolsGenerationService {
             _ => "created_at DESC",
         };
 
-        let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
-            "SELECT id, notebook_id, user_id, type, title, has_custom_title, status, options, result, error_message, version, created_at, updated_at, completed_at FROM generation_jobs WHERE notebook_id = ",
-        );
-        qb.push_bind(notebook_id);
-        qb.push(" AND user_id = ");
-        qb.push_bind(user_id);
+        let mut where_parts = vec!["notebook = $notebook", "user = $user"];
+        if job_type.is_some() {
+            where_parts.push("job_type = $job_type");
+        }
+        if term.is_some() {
+            where_parts.push("string::contains(string::lowercase(title), $lower_term)");
+        }
 
+        let sql = format!(
+            "SELECT * FROM generation_jobs WHERE {} ORDER BY {} LIMIT $limit START $offset",
+            where_parts.join(" AND "),
+            order_clause
+        );
+
+        let mut q = self
+            .db
+            .query(sql)
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("user", rid("users", user_id)))
+            .bind(("limit", bounded_limit))
+            .bind(("offset", bounded_offset));
         if let Some(jt) = job_type {
-            qb.push(" AND type = ");
-            qb.push_bind(jt.as_db_str());
+            q = q.bind(("job_type", jt.as_db_str().to_string()));
         }
         if let Some(t) = term {
-            qb.push(" AND LOWER(title) LIKE LOWER(");
-            qb.push_bind(format!("%{t}%"));
-            qb.push(")");
+            q = q.bind(("lower_term", t.to_lowercase()));
         }
-        qb.push(" ORDER BY ");
-        qb.push(order_clause);
-        qb.push(" LIMIT ");
-        qb.push_bind(bounded_limit);
-        qb.push(" OFFSET ");
-        qb.push_bind(bounded_offset);
 
-        let rows = qb
-            .build_query_as::<GenerationJobRow>()
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows)
+        let mut res = q.await?.check()?;
+        let rows: Vec<DbGenerationJob> = res.take(0)?;
+        rows.into_iter().map(GenerationJobRow::try_from).collect()
     }
 
     pub async fn get_active_jobs(
@@ -394,21 +422,25 @@ impl ToolsGenerationService {
         user_id: Uuid,
         job_type: JobType,
     ) -> AppResult<Vec<GenerationJobRow>> {
-        let rows = sqlx::query_as::<_, GenerationJobRow>(
-            r#"
-            SELECT id, notebook_id, user_id, type, title, has_custom_title, status,
-                   options, result, error_message, version, created_at, updated_at, completed_at
-            FROM generation_jobs
-            WHERE notebook_id = ? AND user_id = ? AND type = ? AND status IN ('PENDING', 'PROCESSING')
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(notebook_id)
-        .bind(user_id)
-        .bind(job_type.as_db_str())
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT * FROM generation_jobs
+                WHERE notebook = $notebook
+                  AND user = $user
+                  AND job_type = $job_type
+                  AND status IN ['PENDING', 'PROCESSING']
+                ORDER BY created_at DESC
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("user", rid("users", user_id)))
+            .bind(("job_type", job_type.as_db_str().to_string()))
+            .await?
+            .check()?;
+        let rows: Vec<DbGenerationJob> = res.take(0)?;
+        rows.into_iter().map(GenerationJobRow::try_from).collect()
     }
 
     pub async fn get_latest_completed_job(
@@ -417,22 +449,29 @@ impl ToolsGenerationService {
         user_id: Uuid,
         job_type: JobType,
     ) -> AppResult<Option<GenerationJobRow>> {
-        let row = sqlx::query_as::<_, GenerationJobRow>(
-            r#"
-            SELECT id, notebook_id, user_id, type, title, has_custom_title, status,
-                   options, result, error_message, version, created_at, updated_at, completed_at
-            FROM generation_jobs
-            WHERE notebook_id = ? AND user_id = ? AND type = ? AND status = 'COMPLETED'
-            ORDER BY created_at DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(notebook_id)
-        .bind(user_id)
-        .bind(job_type.as_db_str())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT * FROM generation_jobs
+                WHERE notebook = $notebook
+                  AND user = $user
+                  AND job_type = $job_type
+                  AND status = 'COMPLETED'
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("user", rid("users", user_id)))
+            .bind(("job_type", job_type.as_db_str().to_string()))
+            .await?
+            .check()?;
+        let rows: Vec<DbGenerationJob> = res.take(0)?;
+        rows.into_iter()
+            .next()
+            .map(GenerationJobRow::try_from)
+            .transpose()
     }
 
     pub fn to_response(job: &GenerationJobRow) -> GenerationJobResponse {
@@ -451,22 +490,29 @@ impl ToolsGenerationService {
             return;
         };
 
-        let claimed = sqlx::query(
-            r#"
-            UPDATE generation_jobs
-            SET status = 'PROCESSING', updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'PENDING'
-            "#,
-        )
-        .bind(job_id)
-        .execute(&self.pool)
-        .await;
+        let claimed: Option<GenerationJobRow> = match self
+            .db
+            .query(
+                r#"
+                UPDATE ONLY $id
+                SET status = 'PROCESSING', updated_at = time::now()
+                WHERE status = 'PENDING'
+                RETURN AFTER
+                "#,
+            )
+            .bind(("id", rid("generation_jobs", job_id)))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Option<DbGenerationJob>>(0)
+                .ok()
+                .flatten()
+                .and_then(|r| GenerationJobRow::try_from(r).ok()),
+            Err(_) => None,
+        };
 
-        if claimed.map(|r| r.rows_affected()).unwrap_or(0) == 0 {
-            return;
-        }
-
-        let Ok(Some(mut job)) = self.find_by_id(job_id).await else {
+        let Some(mut job) = claimed else {
             return;
         };
 
@@ -491,21 +537,26 @@ impl ToolsGenerationService {
                 };
 
                 let now = Utc::now();
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE generation_jobs
-                    SET title = ?, status = 'COMPLETED', result = ?, error_message = NULL,
-                        completed_at = ?, updated_at = ?, version = version + 1
-                    WHERE id = ?
-                    "#,
-                )
-                .bind(&final_title)
-                .bind(&artifact.json_result)
-                .bind(now)
-                .bind(now)
-                .bind(job.id)
-                .execute(&self.pool)
-                .await;
+                let _ = self
+                    .db
+                    .query(
+                        r#"
+                        UPDATE $id
+                        SET title = $title,
+                            status = 'COMPLETED',
+                            result = $result,
+                            error_message = NONE,
+                            completed_at = $now,
+                            updated_at = $now,
+                            version = version + 1
+                        RETURN NONE
+                        "#,
+                    )
+                    .bind(("id", rid("generation_jobs", job.id)))
+                    .bind(("title", final_title.clone()))
+                    .bind(("result", artifact.json_result.clone()))
+                    .bind(("now", now))
+                    .await;
 
                 job.title = final_title;
                 job.status = JobStatus::Completed.as_db_str().to_string();
@@ -524,19 +575,23 @@ impl ToolsGenerationService {
                 tracing::error!("Tool generation job {} ({}) failed: {}", job_id, job.r#type, msg);
 
                 let now = Utc::now();
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE generation_jobs
-                    SET status = 'FAILED', error_message = ?, completed_at = ?, updated_at = ?, version = version + 1
-                    WHERE id = ?
-                    "#,
-                )
-                .bind(&msg)
-                .bind(now)
-                .bind(now)
-                .bind(job.id)
-                .execute(&self.pool)
-                .await;
+                let _ = self
+                    .db
+                    .query(
+                        r#"
+                        UPDATE $id
+                        SET status = 'FAILED',
+                            error_message = $err,
+                            completed_at = $now,
+                            updated_at = $now,
+                            version = version + 1
+                        RETURN NONE
+                        "#,
+                    )
+                    .bind(("id", rid("generation_jobs", job.id)))
+                    .bind(("err", msg.clone()))
+                    .bind(("now", now))
+                    .await;
 
                 job.status = JobStatus::Failed.as_db_str().to_string();
                 job.error_message = Some(msg);
@@ -545,7 +600,7 @@ impl ToolsGenerationService {
             }
         }
 
-        let _ = touch_notebook_last_activity(&self.pool, notebook_id).await;
+        let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
         self.publish_event(&job, user_id, notebook_id);
     }
 
@@ -651,36 +706,57 @@ impl ToolsGenerationService {
             let ordered_chunks: Vec<SourceChunkRow> = if let Some(ids) =
                 selected_ids.filter(|s| !s.is_empty())
             {
-                let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
-                    "SELECT id, source_id, notebook_id, chunk_index, title, link, content FROM source_chunks WHERE notebook_id = ",
-                );
-                qb.push_bind(notebook_id);
-                qb.push(" AND source_id IN (");
-                let mut sep = qb.separated(", ");
-                for id in ids {
-                    sep.push_bind(*id);
-                }
-                qb.push(") ORDER BY chunk_index ASC LIMIT ");
-                qb.push_bind(chunk_limit as i64);
-                qb.build_query_as::<SourceChunkRow>()
-                    .fetch_all(&self.pool)
+                let source_rids: Vec<RecordId> = ids.iter().map(|id| rid("sources", *id)).collect();
+                match self
+                    .db
+                    .query(
+                        r#"
+                        SELECT id, source, notebook, chunk_index, title, link, content
+                        FROM source_chunks
+                        WHERE notebook = $notebook AND source IN $sources
+                        ORDER BY chunk_index ASC
+                        LIMIT $limit
+                        "#,
+                    )
+                    .bind(("notebook", rid("notebooks", notebook_id)))
+                    .bind(("sources", source_rids))
+                    .bind(("limit", chunk_limit as i64))
                     .await
-                    .unwrap_or_default()
+                    .and_then(|r| r.check())
+                {
+                    Ok(mut res) => res
+                        .take::<Vec<DbSourceChunk>>(0)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
             } else {
-                sqlx::query_as::<_, SourceChunkRow>(
-                    r#"
-                    SELECT id, source_id, notebook_id, chunk_index, title, link, content
-                    FROM source_chunks
-                    WHERE notebook_id = ?
-                    ORDER BY chunk_index ASC
-                    LIMIT ?
-                    "#,
-                )
-                .bind(notebook_id)
-                .bind(chunk_limit as i64)
-                .fetch_all(&self.pool)
-                .await
-                .unwrap_or_default()
+                match self
+                    .db
+                    .query(
+                        r#"
+                        SELECT id, source, notebook, chunk_index, title, link, content
+                        FROM source_chunks
+                        WHERE notebook = $notebook
+                        ORDER BY chunk_index ASC
+                        LIMIT $limit
+                        "#,
+                    )
+                    .bind(("notebook", rid("notebooks", notebook_id)))
+                    .bind(("limit", chunk_limit as i64))
+                    .await
+                    .and_then(|r| r.check())
+                {
+                    Ok(mut res) => res
+                        .take::<Vec<DbSourceChunk>>(0)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
             };
 
             context = ordered_chunks
@@ -695,18 +771,23 @@ impl ToolsGenerationService {
             let allowed: HashSet<Uuid> = selected_ids
                 .map(|ids| ids.iter().copied().collect())
                 .unwrap_or_default();
-            let ready_sources: Vec<SourceRow> = sqlx::query_as(
-                r#"
-                SELECT id, notebook_id, source_group_id, icon, title, content,
-                       is_converted_by_ai, summary, status, type, link, created_at, updated_at
-                FROM sources
-                WHERE notebook_id = ? AND status = 'READY'
-                ORDER BY created_at DESC
-                "#,
-            )
-            .bind(notebook_id)
-            .fetch_all(&self.pool)
-            .await?;
+            let mut res = self
+                .db
+                .query(
+                    r#"
+                    SELECT * FROM sources
+                    WHERE notebook = $notebook AND status = 'READY'
+                    ORDER BY created_at DESC
+                    "#,
+                )
+                .bind(("notebook", rid("notebooks", notebook_id)))
+                .await?
+                .check()?;
+            let db_sources: Vec<DbSource> = res.take(0)?;
+            let ready_sources: Vec<SourceRow> = db_sources
+                .into_iter()
+                .map(SourceRow::try_from)
+                .collect::<AppResult<Vec<_>>>()?;
 
             context = ready_sources
                 .into_iter()
@@ -1062,29 +1143,19 @@ METRICS & CUSTOMIZATION:
         })
     }
 
-    async fn find_by_id(&self, job_id: Uuid) -> AppResult<Option<GenerationJobRow>> {
-        let row = sqlx::query_as::<_, GenerationJobRow>(
-            r#"
-            SELECT id, notebook_id, user_id, type, title, has_custom_title, status,
-                   options, result, error_message, version, created_at, updated_at, completed_at
-            FROM generation_jobs
-            WHERE id = ?
-            "#,
-        )
-        .bind(job_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
-    }
-
     async fn find_ready_source_ids(&self, notebook_id: Uuid) -> AppResult<Vec<Uuid>> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM sources WHERE notebook_id = ? AND status = 'READY' ORDER BY created_at DESC",
-        )
-        .bind(notebook_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        let mut res = self
+            .db
+            .query(
+                "SELECT VALUE id FROM sources WHERE notebook = $notebook AND status = 'READY' ORDER BY created_at DESC",
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .await?
+            .check()?;
+        let rows: Vec<RecordId> = res.take(0)?;
+        rows.iter()
+            .map(|r| record_id_to_uuid(r).map_err(Into::into))
+            .collect()
     }
 
     fn publish_event(&self, job: &GenerationJobRow, user_id: Uuid, notebook_id: Uuid) {

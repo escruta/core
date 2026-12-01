@@ -1,6 +1,7 @@
-use crate::models::SourceChunkRow;
-use sqlx::{MySql, MySqlPool, QueryBuilder};
+use crate::db::{rid, Db};
+use crate::models::{DbSourceChunk, SourceChunkRow};
 use std::collections::HashSet;
+use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 const FALLBACK_SCAN_SIZE: i64 = 200;
@@ -37,12 +38,12 @@ impl From<SourceChunkRow> for RetrievedDocument {
 
 #[derive(Clone)]
 pub struct RetrievalService {
-    pool: MySqlPool,
+    db: Db,
 }
 
 impl RetrievalService {
-    pub fn new(pool: MySqlPool) -> Self {
-        Self { pool }
+    pub fn new(db: Db) -> Self {
+        Self { db }
     }
 
     pub async fn search(
@@ -101,45 +102,56 @@ impl RetrievalService {
         selected_source_ids: Option<&[Uuid]>,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<SourceChunkRow>, sqlx::Error> {
+    ) -> Result<Vec<SourceChunkRow>, surrealdb::Error> {
         let limit_i64 = limit as i64;
-        if let Some(ids) = selected_source_ids.filter(|s| !s.is_empty()) {
-            let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
-                "SELECT id, source_id, notebook_id, chunk_index, title, link, content FROM source_chunks WHERE notebook_id = ",
-            );
-            qb.push_bind(notebook_id);
-            qb.push(" AND source_id IN (");
-            let mut sep = qb.separated(", ");
-            for id in ids {
-                sep.push_bind(*id);
-            }
-            qb.push(") AND MATCH(content) AGAINST (");
-            qb.push_bind(query);
-            qb.push(" IN NATURAL LANGUAGE MODE) ORDER BY MATCH(content) AGAINST (");
-            qb.push_bind(query);
-            qb.push(" IN NATURAL LANGUAGE MODE) DESC LIMIT ");
-            qb.push_bind(limit_i64);
-            qb.build_query_as::<SourceChunkRow>()
-                .fetch_all(&self.pool)
-                .await
+        let notebook_rid = rid("notebooks", notebook_id);
+
+        let mut res = if let Some(ids) = selected_source_ids.filter(|s| !s.is_empty()) {
+            let source_rids: Vec<RecordId> = ids.iter().map(|id| rid("sources", *id)).collect();
+            self.db
+                .query(
+                    r#"
+                    SELECT id, source, notebook, chunk_index, title, link, content,
+                           search::score(1) AS _score
+                    FROM source_chunks
+                    WHERE notebook = $notebook
+                      AND source IN $sources
+                      AND content @1,OR@ $q
+                    ORDER BY _score DESC
+                    LIMIT $limit
+                    "#,
+                )
+                .bind(("notebook", notebook_rid))
+                .bind(("sources", source_rids))
+                .bind(("q", query.to_string()))
+                .bind(("limit", limit_i64))
+                .await?
+                .check()?
         } else {
-            sqlx::query_as::<_, SourceChunkRow>(
-                r#"
-                SELECT id, source_id, notebook_id, chunk_index, title, link, content
-                FROM source_chunks
-                WHERE notebook_id = ?
-                  AND MATCH(content) AGAINST (? IN NATURAL LANGUAGE MODE)
-                ORDER BY MATCH(content) AGAINST (? IN NATURAL LANGUAGE MODE) DESC
-                LIMIT ?
-                "#,
-            )
-            .bind(notebook_id)
-            .bind(query)
-            .bind(query)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await
-        }
+            self.db
+                .query(
+                    r#"
+                    SELECT id, source, notebook, chunk_index, title, link, content,
+                           search::score(1) AS _score
+                    FROM source_chunks
+                    WHERE notebook = $notebook
+                      AND content @1,OR@ $q
+                    ORDER BY _score DESC
+                    LIMIT $limit
+                    "#,
+                )
+                .bind(("notebook", notebook_rid))
+                .bind(("q", query.to_string()))
+                .bind(("limit", limit_i64))
+                .await?
+                .check()?
+        };
+
+        let db_rows: Vec<DbSourceChunk> = res.take(0)?;
+        Ok(db_rows
+            .into_iter()
+            .filter_map(|r| SourceChunkRow::try_from(r).ok())
+            .collect())
     }
 
     async fn fallback_search(
@@ -154,20 +166,30 @@ impl RetrievalService {
             return Vec::new();
         }
 
-        let candidates: Vec<SourceChunkRow> = sqlx::query_as(
-            r#"
-            SELECT id, source_id, notebook_id, chunk_index, title, link, content
-            FROM source_chunks
-            WHERE notebook_id = ?
-            ORDER BY chunk_index ASC
-            LIMIT ?
-            "#,
-        )
-        .bind(notebook_id)
-        .bind(FALLBACK_SCAN_SIZE)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let candidates: Vec<SourceChunkRow> = match self
+            .db
+            .query(
+                r#"
+                SELECT id, source, notebook, chunk_index, title, link, content
+                FROM source_chunks
+                WHERE notebook = $notebook
+                ORDER BY chunk_index ASC
+                LIMIT $limit
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("limit", FALLBACK_SCAN_SIZE))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Vec<DbSourceChunk>>(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
 
         let selected: HashSet<Uuid> = selected_source_ids
             .map(|ids| ids.iter().copied().collect())

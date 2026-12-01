@@ -1,8 +1,9 @@
 use crate::config::AppConfig;
+use crate::db::{record_id_to_uuid, rid, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    JobStatus, NotebookSummaryDTO, SourceJobRow, SourceJobType, SourceRow, SourceStatus,
-    SummaryResponse,
+    DbSource, DbSourceJob, JobStatus, NotebookSummaryDTO, SourceJobRow, SourceJobType, SourceRow,
+    SourceStatus, SummaryResponse,
 };
 use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, AiProvider};
 use crate::services::chunk_indexing::ChunkIndexingService;
@@ -13,10 +14,10 @@ use crate::services::touch_notebook_last_activity;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures::stream::{self, StreamExt};
 use serde_json::json;
-use sqlx::MySqlPool;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+use surrealdb::types::RecordId;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -66,7 +67,7 @@ const NOTEBOOK_SUMMARY_SCHEMA: &str = r#"{"summary": "string", "topics": ["strin
 
 #[derive(Clone)]
 pub struct SourceJobService {
-    pool: MySqlPool,
+    db: Db,
     extractor: Arc<dyn ContentExtractor>,
     chunk_indexing: ChunkIndexingService,
     notebook_context: NotebookContextService,
@@ -80,7 +81,7 @@ pub struct SourceJobService {
 impl SourceJobService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        pool: MySqlPool,
+        db: Db,
         extractor: Arc<dyn ContentExtractor>,
         chunk_indexing: ChunkIndexingService,
         notebook_context: NotebookContextService,
@@ -89,7 +90,7 @@ impl SourceJobService {
         config: &AppConfig,
     ) -> Self {
         Self {
-            pool,
+            db,
             extractor,
             chunk_indexing,
             notebook_context,
@@ -110,23 +111,30 @@ impl SourceJobService {
     ) -> AppResult<Uuid> {
         let job_id = Uuid::now_v7();
         let now = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO source_jobs (
-                id, source_id, notebook_id, type, status, file_path, file_name,
-                version, created_at, updated_at
-            ) VALUES (?, ?, ?, 'EXTRACT', 'PENDING', ?, ?, 0, ?, ?)
-            "#,
-        )
-        .bind(job_id)
-        .bind(source_id)
-        .bind(notebook_id)
-        .bind(&file_path)
-        .bind(&file_name)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    source: $source,
+                    notebook: $notebook,
+                    job_type: 'EXTRACT',
+                    status: 'PENDING',
+                    file_path: $file_path,
+                    file_name: $file_name,
+                    version: 0,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .bind(("source", Some(rid("sources", source_id))))
+            .bind(("notebook", Some(rid("notebooks", notebook_id))))
+            .bind(("file_path", file_path))
+            .bind(("file_name", file_name))
+            .bind(("now", now))
+            .await?
+            .check()?;
 
         self.dispatch(job_id);
         Ok(job_id)
@@ -137,75 +145,97 @@ impl SourceJobService {
         source_id: Uuid,
         notebook_id: Uuid,
     ) -> AppResult<Uuid> {
-        let existing: Option<(Uuid,)> = sqlx::query_as(
-            r#"
-            SELECT id FROM source_jobs
-            WHERE source_id = ? AND type = 'SOURCE_SUMMARY' AND status IN ('PENDING', 'PROCESSING')
-            ORDER BY created_at DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(source_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT VALUE id FROM source_jobs
+                WHERE source = $source
+                  AND job_type = 'SOURCE_SUMMARY'
+                  AND status IN ['PENDING', 'PROCESSING']
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(("source", rid("sources", source_id)))
+            .await?
+            .check()?;
 
-        if let Some((existing_id,)) = existing {
-            return Ok(existing_id);
+        let existing: Vec<RecordId> = res.take(0)?;
+        if let Some(existing_rid) = existing.first() {
+            return Ok(record_id_to_uuid(existing_rid)?);
         }
 
         let job_id = Uuid::now_v7();
         let now = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO source_jobs (
-                id, source_id, notebook_id, type, status, version, created_at, updated_at
-            ) VALUES (?, ?, ?, 'SOURCE_SUMMARY', 'PENDING', 0, ?, ?)
-            "#,
-        )
-        .bind(job_id)
-        .bind(source_id)
-        .bind(notebook_id)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    source: $source,
+                    notebook: $notebook,
+                    job_type: 'SOURCE_SUMMARY',
+                    status: 'PENDING',
+                    version: 0,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .bind(("source", Some(rid("sources", source_id))))
+            .bind(("notebook", Some(rid("notebooks", notebook_id))))
+            .bind(("now", now))
+            .await?
+            .check()?;
 
         self.dispatch(job_id);
         Ok(job_id)
     }
 
     pub async fn start_notebook_summary_job(&self, notebook_id: Uuid) -> AppResult<Uuid> {
-        let existing: Option<(Uuid,)> = sqlx::query_as(
-            r#"
-            SELECT id FROM source_jobs
-            WHERE notebook_id = ? AND type = 'NOTEBOOK_SUMMARY' AND status IN ('PENDING', 'PROCESSING')
-            ORDER BY created_at DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(notebook_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT VALUE id FROM source_jobs
+                WHERE notebook = $notebook
+                  AND job_type = 'NOTEBOOK_SUMMARY'
+                  AND status IN ['PENDING', 'PROCESSING']
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .await?
+            .check()?;
 
-        if let Some((existing_id,)) = existing {
-            return Ok(existing_id);
+        let existing: Vec<RecordId> = res.take(0)?;
+        if let Some(existing_rid) = existing.first() {
+            return Ok(record_id_to_uuid(existing_rid)?);
         }
 
         let job_id = Uuid::now_v7();
         let now = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO source_jobs (
-                id, source_id, notebook_id, type, status, version, created_at, updated_at
-            ) VALUES (?, NULL, ?, 'NOTEBOOK_SUMMARY', 'PENDING', 0, ?, ?)
-            "#,
-        )
-        .bind(job_id)
-        .bind(notebook_id)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    source: NONE,
+                    notebook: $notebook,
+                    job_type: 'NOTEBOOK_SUMMARY',
+                    status: 'PENDING',
+                    version: 0,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .bind(("notebook", Some(rid("notebooks", notebook_id))))
+            .bind(("now", now))
+            .await?
+            .check()?;
 
         self.dispatch(job_id);
         Ok(job_id)
@@ -222,71 +252,75 @@ impl SourceJobService {
     }
 
     pub async fn resume_pending_jobs(&self) {
-        match sqlx::query(
-            "UPDATE source_jobs SET status = 'PENDING', updated_at = CURRENT_TIMESTAMP WHERE status = 'PROCESSING'",
-        )
-        .execute(&self.pool)
-        .await
+        match self
+            .db
+            .query(
+                "UPDATE source_jobs SET status = 'PENDING', updated_at = time::now() WHERE status = 'PROCESSING' RETURN VALUE id",
+            )
+            .await
+            .and_then(|r| r.check())
         {
-            Ok(res) if res.rows_affected() > 0 => {
-                tracing::info!("Requeued {} orphaned source jobs", res.rows_affected());
+            Ok(mut res) => {
+                let ids: Vec<RecordId> = res.take(0).unwrap_or_default();
+                if !ids.is_empty() {
+                    tracing::info!("Requeued {} orphaned source jobs", ids.len());
+                }
             }
             Err(e) => {
                 tracing::warn!("Could not requeue orphaned source jobs: {}", e);
                 return;
             }
-            _ => {}
         }
 
-        let pending: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM source_jobs WHERE status IN ('PENDING', 'PROCESSING')",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let pending: Vec<RecordId> = match self
+            .db
+            .query(
+                "SELECT VALUE id FROM source_jobs WHERE status IN ['PENDING', 'PROCESSING'] ORDER BY created_at ASC",
+            )
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res.take(0).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
 
         if !pending.is_empty() {
             tracing::info!("Resuming {} pending source jobs", pending.len());
-            for (job_id,) in pending {
-                self.dispatch(job_id);
+            for job_rid in pending {
+                if let Ok(job_id) = record_id_to_uuid(&job_rid) {
+                    self.dispatch(job_id);
+                }
             }
         }
     }
 
     pub async fn process_job(&self, job_id: Uuid) {
         let stale_before = Utc::now() - ChronoDuration::minutes(STALE_JOB_MINUTES);
-        let claimed = sqlx::query(
-            r#"
-            UPDATE source_jobs
-            SET status = 'PROCESSING', updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-              AND (status = 'PENDING' OR (status = 'PROCESSING' AND updated_at < ?))
-            "#,
-        )
-        .bind(job_id)
-        .bind(stale_before)
-        .execute(&self.pool)
-        .await;
+        let claimed: Option<SourceJobRow> = match self
+            .db
+            .query(
+                r#"
+                UPDATE ONLY $id
+                SET status = 'PROCESSING', updated_at = time::now()
+                WHERE status = 'PENDING'
+                   OR (status = 'PROCESSING' AND updated_at < $stale_before)
+                RETURN AFTER
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .bind(("stale_before", stale_before))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Option<DbSourceJob>>(0)
+                .ok()
+                .flatten()
+                .and_then(|r| SourceJobRow::try_from(r).ok()),
+            Err(_) => None,
+        };
 
-        if claimed.map(|r| r.rows_affected()).unwrap_or(0) == 0 {
-            return;
-        }
-
-        let job: Option<SourceJobRow> = sqlx::query_as(
-            r#"
-            SELECT id, source_id, notebook_id, type, status, result, error_message,
-                   file_path, file_name, version, created_at, updated_at, completed_at
-            FROM source_jobs
-            WHERE id = ?
-            "#,
-        )
-        .bind(job_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-
-        let Some(mut job) = job else {
+        let Some(mut job) = claimed else {
             return;
         };
 
@@ -303,19 +337,23 @@ impl SourceJobService {
         match run_result {
             Ok(owner_id) => {
                 let now = Utc::now();
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE source_jobs
-                    SET status = 'COMPLETED', result = ?, completed_at = ?, updated_at = ?, version = version + 1
-                    WHERE id = ?
-                    "#,
-                )
-                .bind(&job.result)
-                .bind(now)
-                .bind(now)
-                .bind(job.id)
-                .execute(&self.pool)
-                .await;
+                let _ = self
+                    .db
+                    .query(
+                        r#"
+                        UPDATE $id
+                        SET status = 'COMPLETED',
+                            result = $result,
+                            completed_at = $now,
+                            updated_at = $now,
+                            version = version + 1
+                        RETURN NONE
+                        "#,
+                    )
+                    .bind(("id", rid("source_jobs", job.id)))
+                    .bind(("result", job.result.clone()))
+                    .bind(("now", now))
+                    .await;
                 job.status = JobStatus::Completed.as_db_str().to_string();
                 self.publish_completion(&job, job_type, owner_id).await;
             }
@@ -324,49 +362,72 @@ impl SourceJobService {
                 tracing::error!("Source job {} ({}) failed: {}", job_id, job.r#type, err_msg);
                 let now = Utc::now();
                 if job_type == SourceJobType::Extract {
-                    if let Ok(mut tx) = self.pool.begin().await {
-                        let _ = sqlx::query(
-                            r#"
-                            UPDATE source_jobs
-                            SET status = 'FAILED', error_message = ?, completed_at = ?, updated_at = ?, version = version + 1
-                            WHERE id = ?
-                            "#,
-                        )
-                        .bind(&err_msg)
-                        .bind(now)
-                        .bind(now)
-                        .bind(job.id)
-                        .execute(&mut *tx)
-                        .await;
-                        if let Some(sid) = job.source_id {
-                            let _ = sqlx::query(
-                                "UPDATE sources SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    if let Some(sid) = job.source_id {
+                        let _ = self
+                            .db
+                            .query(
+                                r#"
+                                BEGIN TRANSACTION;
+                                UPDATE $job_id
+                                SET status = 'FAILED',
+                                    error_message = $err,
+                                    completed_at = $now,
+                                    updated_at = $now,
+                                    version = version + 1
+                                RETURN NONE;
+                                UPDATE $source_id
+                                SET status = 'FAILED', updated_at = time::now()
+                                RETURN NONE;
+                                COMMIT TRANSACTION;
+                                "#,
                             )
-                            .bind(sid)
-                            .execute(&mut *tx)
+                            .bind(("job_id", rid("source_jobs", job.id)))
+                            .bind(("source_id", rid("sources", sid)))
+                            .bind(("err", err_msg.clone()))
+                            .bind(("now", now))
                             .await;
-                        }
-                        let _ = tx.commit().await;
+                    } else {
+                        let _ = self
+                            .db
+                            .query(
+                                r#"
+                                UPDATE $job_id
+                                SET status = 'FAILED',
+                                    error_message = $err,
+                                    completed_at = $now,
+                                    updated_at = $now,
+                                    version = version + 1
+                                RETURN NONE
+                                "#,
+                            )
+                            .bind(("job_id", rid("source_jobs", job.id)))
+                            .bind(("err", err_msg.clone()))
+                            .bind(("now", now))
+                            .await;
                     }
                     if let Some(nb_id) = job.notebook_id {
-                        let _ = touch_notebook_last_activity(&self.pool, nb_id).await;
+                        let _ = touch_notebook_last_activity(&self.db, nb_id).await;
                     }
                 } else {
-                    let _ = sqlx::query(
-                        r#"
-                        UPDATE source_jobs
-                        SET status = 'FAILED', error_message = ?, completed_at = ?, updated_at = ?, version = version + 1
-                        WHERE id = ?
-                        "#,
-                    )
-                    .bind(&err_msg)
-                    .bind(now)
-                    .bind(now)
-                    .bind(job.id)
-                    .execute(&self.pool)
-                    .await;
+                    let _ = self
+                        .db
+                        .query(
+                            r#"
+                            UPDATE $job_id
+                            SET status = 'FAILED',
+                                error_message = $err,
+                                completed_at = $now,
+                                updated_at = $now,
+                                version = version + 1
+                            RETURN NONE
+                            "#,
+                        )
+                        .bind(("job_id", rid("source_jobs", job.id)))
+                        .bind(("err", err_msg.clone()))
+                        .bind(("now", now))
+                        .await;
                     if let Some(nb_id) = job.notebook_id {
-                        let _ = touch_notebook_last_activity(&self.pool, nb_id).await;
+                        let _ = touch_notebook_last_activity(&self.db, nb_id).await;
                     }
                 }
                 job.error_message = Some(err_msg);
@@ -385,18 +446,17 @@ impl SourceJobService {
             .source_id
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing source_id on extract job")))?;
 
-        let source: SourceRow = sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, source_group_id, icon, title, content,
-                   is_converted_by_ai, summary, status, type, link, created_at, updated_at
-            FROM sources
-            WHERE id = ?
-            "#,
-        )
-        .bind(source_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
+        let mut res = self
+            .db
+            .query("SELECT * FROM ONLY $id")
+            .bind(("id", rid("sources", source_id)))
+            .await?
+            .check()?;
+        let source = res
+            .take::<Option<DbSource>>(0)?
+            .map(SourceRow::try_from)
+            .transpose()?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
 
         let (extracted_title, content) = if let Some(ref fp) = job.file_path {
             let path = Path::new(fp);
@@ -432,30 +492,28 @@ impl SourceJobService {
             )
             .await?;
 
-        sqlx::query(
-            r#"
-            UPDATE sources
-            SET title = ?, content = ?, status = 'READY', updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            "#,
-        )
-        .bind(&final_title)
-        .bind(&content)
-        .bind(source.id)
-        .execute(&self.pool)
-        .await?;
+        self.db
+            .query(
+                r#"
+                UPDATE $id
+                SET title = $title,
+                    content = $content,
+                    status = 'READY',
+                    updated_at = time::now()
+                RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("sources", source.id)))
+            .bind(("title", final_title))
+            .bind(("content", content))
+            .await?
+            .check()?;
 
-        let _ = touch_notebook_last_activity(&self.pool, source.notebook_id).await;
+        let _ = touch_notebook_last_activity(&self.db, source.notebook_id).await;
         self.notebook_context.evict();
 
-        let owner_id: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT n.user_id FROM sources s JOIN notebooks n ON s.notebook_id = n.id WHERE s.id = ?",
-        )
-        .bind(source.id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(owner_id.map(|(id,)| id))
+        let owner_id = self.find_source_owner(source.id).await?;
+        Ok(owner_id)
     }
 
     async fn process_source_summary(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
@@ -463,41 +521,33 @@ impl SourceJobService {
             .source_id
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing source_id")))?;
 
-        let source: SourceRow = sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, source_group_id, icon, title, content,
-                   is_converted_by_ai, summary, status, type, link, created_at, updated_at
-            FROM sources
-            WHERE id = ?
-            "#,
-        )
-        .bind(source_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
+        let mut res = self
+            .db
+            .query("SELECT * FROM ONLY $id")
+            .bind(("id", rid("sources", source_id)))
+            .await?
+            .check()?;
+        let source = res
+            .take::<Option<DbSource>>(0)?
+            .map(SourceRow::try_from)
+            .transpose()?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
 
         let summary = self.summarize_in_chunks(&source.content).await?;
 
-        sqlx::query(
-            "UPDATE sources SET summary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        )
-        .bind(&summary)
-        .bind(source.id)
-        .execute(&self.pool)
-        .await?;
+        self.db
+            .query("UPDATE $id SET summary = $summary, updated_at = time::now() RETURN NONE")
+            .bind(("id", rid("sources", source.id)))
+            .bind(("summary", summary.clone()))
+            .await?
+            .check()?;
 
-        let _ = touch_notebook_last_activity(&self.pool, source.notebook_id).await;
+        let _ = touch_notebook_last_activity(&self.db, source.notebook_id).await;
         self.notebook_context.evict();
         job.result = Some(summary);
 
-        let owner_id: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT n.user_id FROM sources s JOIN notebooks n ON s.notebook_id = n.id WHERE s.id = ?",
-        )
-        .bind(source.id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(owner_id.map(|(id,)| id))
+        let owner_id = self.find_source_owner(source.id).await?;
+        Ok(owner_id)
     }
 
     async fn process_notebook_summary(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
@@ -519,29 +569,49 @@ impl SourceJobService {
             serde_json::to_string(&summary_dto.topics).ok()
         };
 
-        sqlx::query(
-            r#"
-            UPDATE notebooks
-            SET summary = ?, summary_topics = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            "#,
-        )
-        .bind(&summary_dto.summary)
-        .bind(&topics_json)
-        .bind(notebook_id)
-        .execute(&self.pool)
-        .await?;
+        self.db
+            .query(
+                r#"
+                UPDATE $id
+                SET summary = $summary,
+                    summary_topics = $topics,
+                    updated_at = time::now()
+                RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("notebooks", notebook_id)))
+            .bind(("summary", summary_dto.summary.clone()))
+            .bind(("topics", topics_json))
+            .await?
+            .check()?;
 
         job.result = Some(summary_dto.summary);
         self.notebook_context.evict();
 
-        let owner_id: Option<(Uuid,)> =
-            sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
-                .bind(notebook_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let owner_id = self.find_notebook_owner(notebook_id).await?;
+        Ok(owner_id)
+    }
 
-        Ok(owner_id.map(|(id,)| id))
+    async fn find_source_owner(&self, source_id: Uuid) -> AppResult<Option<Uuid>> {
+        let mut res = self
+            .db
+            .query("SELECT VALUE notebook.user FROM ONLY $id")
+            .bind(("id", rid("sources", source_id)))
+            .await?
+            .check()?;
+        let owner_rid: Option<RecordId> = res.take(0)?;
+        owner_rid.as_ref().map(record_id_to_uuid).transpose().map_err(Into::into)
+    }
+
+    async fn find_notebook_owner(&self, notebook_id: Uuid) -> AppResult<Option<Uuid>> {
+        let mut res = self
+            .db
+            .query("SELECT VALUE user FROM ONLY $id")
+            .bind(("id", rid("notebooks", notebook_id)))
+            .await?
+            .check()?;
+        let owner_rid: Option<RecordId> = res.take(0)?;
+        owner_rid.as_ref().map(record_id_to_uuid).transpose().map_err(Into::into)
     }
 
     async fn summarize_in_chunks(&self, content: &str) -> AppResult<String> {
@@ -677,41 +747,26 @@ impl SourceJobService {
 
     async fn publish_failure(&self, job: &SourceJobRow, job_type: SourceJobType) {
         if job_type == SourceJobType::NotebookSummary {
-            if let Some(nb_id) = job.notebook_id {
-                let owner_id: Option<(Uuid,)> =
-                    sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
-                        .bind(nb_id)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .ok()
-                        .flatten();
-                if let Some((owner_id,)) = owner_id {
-                    self.sse.publish(
-                        owner_id,
-                        "summary.updated",
-                        &json!({
-                            "notebookId": nb_id.to_string(),
-                            "summary": ""
-                        }),
-                    );
-                }
+            if let Some(nb_id) = job.notebook_id
+                && let Ok(Some(owner_id)) = self.find_notebook_owner(nb_id).await
+            {
+                self.sse.publish(
+                    owner_id,
+                    "summary.updated",
+                    &json!({
+                        "notebookId": nb_id.to_string(),
+                        "summary": ""
+                    }),
+                );
             }
             return;
         }
 
-        if let Some(source_id) = job.source_id {
-            let owner_id: Option<(Uuid,)> = sqlx::query_as(
-                "SELECT n.user_id FROM sources s JOIN notebooks n ON s.notebook_id = n.id WHERE s.id = ?",
-            )
-            .bind(source_id)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten();
-            if let Some((owner_id,)) = owner_id {
-                let payload = self.source_event_payload(job, SourceStatus::Failed).await;
-                self.sse.publish(owner_id, "source.updated", &payload);
-            }
+        if let Some(source_id) = job.source_id
+            && let Ok(Some(owner_id)) = self.find_source_owner(source_id).await
+        {
+            let payload = self.source_event_payload(job, SourceStatus::Failed).await;
+            self.sse.publish(owner_id, "source.updated", &payload);
         }
     }
 
@@ -721,11 +776,13 @@ impl SourceJobService {
         fallback_status: SourceStatus,
     ) -> serde_json::Value {
         let status = if let Some(sid) = job.source_id {
-            sqlx::query_scalar::<_, String>("SELECT status FROM sources WHERE id = ?")
-                .bind(sid)
-                .fetch_optional(&self.pool)
+            self.db
+                .query("SELECT VALUE status FROM ONLY $id")
+                .bind(("id", rid("sources", sid)))
                 .await
                 .ok()
+                .and_then(|r| r.check().ok())
+                .and_then(|mut r| r.take::<Option<String>>(0).ok())
                 .flatten()
                 .map(|s| SourceStatus::from_db_str(&s))
                 .unwrap_or(fallback_status)

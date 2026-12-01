@@ -24,18 +24,16 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env();
     let prometheus = init_metrics();
 
-    tracing::info!("Connecting to MariaDB...");
-    let pool = db::create_pool(&config).await?;
-    db::run_migrations(&pool).await?;
-    tracing::info!("Database migrations verified");
-
-    let redis_url = config.redis_url();
-    let redis_client = redis::Client::open(redis_url.clone())?;
-    let redis_cfg = redis::aio::ConnectionManagerConfig::new()
-        .set_connection_timeout(Duration::from_secs(2))
-        .set_response_timeout(Duration::from_secs(2));
-    let redis = redis::aio::ConnectionManager::new_with_config(redis_client, redis_cfg).await?;
-    tracing::info!("Connected to Redis at {}:{}", config.kv_host, config.kv_port);
+    let endpoint = config.surreal_endpoint()?;
+    tracing::info!(
+        "Connecting to SurrealDB 4 at {} (ns: {}, db: {})...",
+        endpoint,
+        config.db_namespace,
+        config.db_database
+    );
+    let database = db::connect(&config).await?;
+    db::run_migrations(&database).await?;
+    tracing::info!("SurrealDB 4 schema migrations verified");
 
     let ai = Arc::new(OpenAiProvider::new(&config)?);
     tracing::info!(
@@ -50,15 +48,14 @@ async fn main() -> anyhow::Result<()> {
     let heartbeat_ms = config.sse_heartbeat_ms;
     let state = AppState::build(
         config,
-        pool,
-        redis,
+        database,
         prometheus,
         ai,
         extractor,
         email_sender,
     );
 
-    state.sse_notifications.spawn_redis_listener(redis_url);
+    state.sse_notifications.spawn_live_listener();
     state.sse_notifications.spawn_heartbeat_task(heartbeat_ms);
     state.source_jobs.resume_pending_jobs().await;
 

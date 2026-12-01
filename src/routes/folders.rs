@@ -1,6 +1,7 @@
 use crate::auth::{AppJson, AppPath, AuthUser};
+use crate::db::rid;
 use crate::error::{AppError, AppResult};
-use crate::models::{FolderCreationDTO, FolderResponseDTO, FolderRow, FolderUpdateDTO};
+use crate::models::{DbFolder, FolderCreationDTO, FolderResponseDTO, FolderRow, FolderUpdateDTO};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -19,17 +20,17 @@ async fn get_folders(
     auth: AuthUser,
     State(state): State<AppState>,
 ) -> AppResult<Json<Vec<FolderResponseDTO>>> {
-    let rows: Vec<FolderRow> = sqlx::query_as(
-        r#"
-        SELECT id, user_id, title, color, created_at, updated_at
-        FROM folders
-        WHERE user_id = ?
-        ORDER BY created_at DESC
-        "#,
-    )
-    .bind(auth.user_id)
-    .fetch_all(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM folders WHERE user = $user ORDER BY created_at DESC")
+        .bind(("user", rid("users", auth.user_id)))
+        .await?
+        .check()?;
+    let db_rows: Vec<DbFolder> = res.take(0)?;
+    let rows: Vec<FolderRow> = db_rows
+        .into_iter()
+        .map(FolderRow::try_from)
+        .collect::<AppResult<Vec<_>>>()?;
 
     Ok(Json(rows.iter().map(FolderResponseDTO::from).collect()))
 }
@@ -42,24 +43,30 @@ async fn create_folder(
     if dto.title.trim().is_empty() {
         return Err(AppError::validation(&[("title", "must not be blank")]));
     }
-    let _ = auth.load_user(&state.pool).await?;
+    let _ = auth.load_user(&state.db).await?;
 
     let id = Uuid::now_v7();
-    let now = Utc::now().naive_utc();
-    sqlx::query(
-        r#"
-        INSERT INTO folders (id, user_id, title, color, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .bind(&dto.title)
-    .bind(&dto.color)
-    .bind(now)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    let now = Utc::now();
+    state
+        .db
+        .query(
+            r#"
+            CREATE $id CONTENT {
+                user: $user,
+                title: $title,
+                color: $color,
+                created_at: $now,
+                updated_at: $now
+            } RETURN NONE
+            "#,
+        )
+        .bind(("id", rid("folders", id)))
+        .bind(("user", rid("users", auth.user_id)))
+        .bind(("title", dto.title.clone()))
+        .bind(("color", dto.color.clone()))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
     let row = FolderRow {
         id,
@@ -82,26 +89,32 @@ async fn update_folder(
         return Err(AppError::validation(&[("title", "must not be blank")]));
     }
 
-    let existing: Option<FolderRow> = sqlx::query_as(
-        "SELECT id, user_id, title, color, created_at, updated_at FROM folders WHERE id = ? AND user_id = ?",
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM ONLY $id WHERE user = $user")
+        .bind(("id", rid("folders", id)))
+        .bind(("user", rid("users", auth.user_id)))
+        .await?
+        .check()?;
+    let existing = res
+        .take::<Option<DbFolder>>(0)?
+        .map(FolderRow::try_from)
+        .transpose()?;
 
     let Some(mut folder) = existing else {
         return Ok(Err(StatusCode::NOT_FOUND));
     };
 
-    let now = Utc::now().naive_utc();
-    sqlx::query("UPDATE folders SET title = ?, color = ?, updated_at = ? WHERE id = ?")
-        .bind(&dto.title)
-        .bind(&dto.color)
-        .bind(now)
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
+    let now = Utc::now();
+    state
+        .db
+        .query("UPDATE $id SET title = $title, color = $color, updated_at = $now RETURN NONE")
+        .bind(("id", rid("folders", id)))
+        .bind(("title", dto.title.clone()))
+        .bind(("color", dto.color.clone()))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
     folder.title = dto.title;
     folder.color = dto.color;
@@ -115,13 +128,16 @@ async fn delete_folder(
     State(state): State<AppState>,
     AppPath(id): AppPath<Uuid>,
 ) -> AppResult<StatusCode> {
-    let res = sqlx::query("DELETE FROM folders WHERE id = ? AND user_id = ?")
-        .bind(id)
-        .bind(auth.user_id)
-        .execute(&state.pool)
-        .await?;
+    let mut res = state
+        .db
+        .query("DELETE $id WHERE user = $user RETURN BEFORE")
+        .bind(("id", rid("folders", id)))
+        .bind(("user", rid("users", auth.user_id)))
+        .await?
+        .check()?;
+    let deleted: Vec<DbFolder> = res.take(0)?;
 
-    if res.rows_affected() > 0 {
+    if !deleted.is_empty() {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Ok(StatusCode::NOT_FOUND)

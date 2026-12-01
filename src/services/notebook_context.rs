@@ -1,7 +1,7 @@
-use crate::models::SourceChunkRow;
+use crate::db::{rid, take_count, Db};
+use crate::models::{DbSourceChunk, SourceChunkRow};
 use crate::services::retrieval::{RetrievalService, RetrievedDocument};
 use moka::future::Cache;
-use sqlx::MySqlPool;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -10,7 +10,7 @@ const MAX_CONTEXT_CHARS: usize = 60_000;
 
 #[derive(Clone)]
 pub struct NotebookContextService {
-    pool: MySqlPool,
+    db: Db,
     retrieval: RetrievalService,
     docs_cache: Cache<String, Vec<RetrievedDocument>>,
     text_cache: Cache<String, String>,
@@ -18,7 +18,7 @@ pub struct NotebookContextService {
 }
 
 impl NotebookContextService {
-    pub fn new(pool: MySqlPool, retrieval: RetrievalService) -> Self {
+    pub fn new(db: Db, retrieval: RetrievalService) -> Self {
         let docs_cache = Cache::builder()
             .max_capacity(2_000)
             .time_to_live(Duration::from_secs(10 * 60))
@@ -33,7 +33,7 @@ impl NotebookContextService {
             .build();
 
         Self {
-            pool,
+            db,
             retrieval,
             docs_cache,
             text_cache,
@@ -47,14 +47,18 @@ impl NotebookContextService {
             return cached;
         }
 
-        let has_sources: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM sources WHERE notebook_id = ? LIMIT 1")
-                .bind(notebook_id)
-                .fetch_one(&self.pool)
-                .await
-                .unwrap_or((0,));
+        let has_sources = match self
+            .db
+            .query("SELECT count() FROM sources WHERE notebook = $notebook GROUP ALL")
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => take_count(&mut res, 0).unwrap_or(0),
+            Err(_) => 0,
+        };
 
-        if has_sources.0 == 0 {
+        if has_sources == 0 {
             let empty = Vec::new();
             self.docs_cache.insert(key, empty.clone()).await;
             return empty;
@@ -66,20 +70,30 @@ impl NotebookContextService {
             .await;
 
         if docs.is_empty() {
-            let ordered: Vec<SourceChunkRow> = sqlx::query_as(
-                r#"
-                SELECT id, source_id, notebook_id, chunk_index, title, link, content
-                FROM source_chunks
-                WHERE notebook_id = ?
-                ORDER BY chunk_index ASC
-                LIMIT ?
-                "#,
-            )
-            .bind(notebook_id)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .unwrap_or_default();
+            let ordered: Vec<SourceChunkRow> = match self
+                .db
+                .query(
+                    r#"
+                    SELECT id, source, notebook, chunk_index, title, link, content
+                    FROM source_chunks
+                    WHERE notebook = $notebook
+                    ORDER BY chunk_index ASC
+                    LIMIT $limit
+                    "#,
+                )
+                .bind(("notebook", rid("notebooks", notebook_id)))
+                .bind(("limit", limit as i64))
+                .await
+                .and_then(|r| r.check())
+            {
+                Ok(mut res) => res
+                    .take::<Vec<DbSourceChunk>>(0)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
             docs = ordered.into_iter().map(RetrievedDocument::from).collect();
         }
 

@@ -14,6 +14,6 @@ async fn stream_notifications(
     auth: AuthUser,
     State(state): State<AppState>,
 ) -> AppResult<SseStreamResponse> {
-    let user = auth.load_user(&state.pool).await?;
+    let user = auth.load_user(&state.db).await?;
     Ok(state.sse_notifications.register(user.id))
 }

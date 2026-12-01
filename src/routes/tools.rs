@@ -40,8 +40,8 @@ async fn start_generation(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(req): AppJson<GenerationRequest>,
 ) -> AppResult<(StatusCode, Json<JobStartedResponse>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
     state
         .rate_limit
         .check_chat_request(Some(user.id), &client.ip_address)
@@ -84,8 +84,8 @@ async fn retry_job(
     AppPath((notebook_id, job_id)): AppPath<(Uuid, Uuid)>,
     body: Bytes,
 ) -> AppResult<(StatusCode, Json<GenerationJobResponse>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
     state
         .rate_limit
         .check_chat_request(Some(user.id), &client.ip_address)
@@ -122,8 +122,8 @@ async fn get_job_status(
     State(state): State<AppState>,
     AppPath((notebook_id, job_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<Result<Json<GenerationJobResponse>, StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
 
     match state
         .tools_generation
@@ -141,8 +141,8 @@ async fn rename_job(
     AppPath((notebook_id, job_id)): AppPath<(Uuid, Uuid)>,
     AppJson(dto): AppJson<GenerationJobUpdateDTO>,
 ) -> AppResult<Result<Json<GenerationJobResponse>, StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
 
     let mut errs = Vec::new();
     if dto.title.trim().is_empty() {
@@ -169,8 +169,8 @@ async fn delete_job(
     State(state): State<AppState>,
     AppPath((notebook_id, job_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
 
     if state
         .tools_generation
@@ -199,8 +199,8 @@ async fn get_all_jobs(
     AppPath(notebook_id): AppPath<Uuid>,
     Query(query): Query<JobsQuery>,
 ) -> AppResult<Json<Vec<GenerationJobResponse>>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
 
     let jobs = state
         .tools_generation
@@ -227,8 +227,8 @@ async fn get_latest_job(
     State(state): State<AppState>,
     AppPath((notebook_id, job_type_str)): AppPath<(Uuid, String)>,
 ) -> AppResult<Response> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
-    let user = auth.load_user(&state.pool).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    let user = auth.load_user(&state.db).await?;
 
     let job_type = JobType::from_db_str(&job_type_str)
         .ok_or_else(|| AppError::BadRequest(format!("Invalid job type: {job_type_str}")))?;

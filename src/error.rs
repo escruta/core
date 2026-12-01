@@ -1,3 +1,4 @@
+use crate::db::is_unique_violation;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -73,7 +74,7 @@ pub enum AppError {
     AiFatal(StatusCode),
 
     #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] surrealdb::Error),
 
     #[error("Internal error: {0}")]
     Internal(#[from] anyhow::Error),
@@ -194,22 +195,15 @@ impl IntoResponse for AppError {
                 )
             }
             AppError::Database(err) => {
-                if let sqlx::Error::Database(db_err) = &err {
-                    let code = db_err.code().unwrap_or_default();
-                    if code == "23000" || code == "1062" || code == "1451" || code == "1452" {
-                        return (
+                if is_unique_violation(&err) {
+                    return problem_response(
+                        StatusCode::CONFLICT,
+                        ProblemDetail::new(
                             StatusCode::CONFLICT,
-                            problem_response(
-                                StatusCode::CONFLICT,
-                                ProblemDetail::new(
-                                    StatusCode::CONFLICT,
-                                    "Conflict",
-                                    Some("The operation conflicts with existing data. Refresh and try again.".to_string()),
-                                ),
-                            ),
-                        )
-                            .into_response();
-                    }
+                            "Conflict",
+                            Some("The operation conflicts with existing data. Refresh and try again.".to_string()),
+                        ),
+                    );
                 }
                 tracing::error!("Database error: {:?}", err);
                 (

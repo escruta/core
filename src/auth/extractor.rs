@@ -1,5 +1,6 @@
+use crate::db::{rid, Db};
 use crate::error::{AppError, AppResult};
-use crate::models::UserRow;
+use crate::models::{DbUser, UserRow};
 use crate::services::is_user_notebook_owner;
 use crate::state::AppState;
 use axum::extract::rejection::{JsonRejection, PathRejection};
@@ -9,7 +10,6 @@ use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::Json;
 use serde::de::DeserializeOwned;
-use sqlx::MySqlPool;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
@@ -21,14 +21,18 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
-    pub async fn load_user(&self, pool: &MySqlPool) -> AppResult<UserRow> {
-        sqlx::query_as::<_, UserRow>(
-            "SELECT id, name, email, created_at, updated_at FROM users WHERE id = ?",
-        )
-        .bind(self.user_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized(Some("User not found".to_string())))
+    pub async fn load_user(&self, db: &Db) -> AppResult<UserRow> {
+        let mut res = db
+            .query("SELECT * FROM ONLY $id")
+            .bind(("id", rid("users", self.user_id)))
+            .await?
+            .check()?;
+        let row: Option<DbUser> = res.take(0)?;
+        let user = row
+            .map(UserRow::try_from)
+            .transpose()?
+            .ok_or_else(|| AppError::Unauthorized(Some("User not found".to_string())))?;
+        Ok(user)
     }
 }
 
@@ -113,12 +117,8 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Verifies notebook ownership and returns 403 Forbidden if not owned by `user_id`.
-pub async fn require_notebook_owner(
-    pool: &MySqlPool,
-    notebook_id: Uuid,
-    user_id: Uuid,
-) -> AppResult<()> {
-    if !is_user_notebook_owner(pool, notebook_id, user_id).await? {
+pub async fn require_notebook_owner(db: &Db, notebook_id: Uuid, user_id: Uuid) -> AppResult<()> {
+    if !is_user_notebook_owner(db, notebook_id, user_id).await? {
         return Err(AppError::Forbidden(Some(
             "User does not have permission to access this notebook.".to_string(),
         )));
@@ -127,7 +127,7 @@ pub async fn require_notebook_owner(
 }
 
 /// JSON extractor that turns malformed JSON / deserialization failures into
-/// RFC 7807 `400 Bad Request` ProblemDetail responses (matching Spring Boot).
+/// RFC 7807 `400 Bad Request` ProblemDetail responses.
 pub struct AppJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for AppJson<T>

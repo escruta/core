@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::db::Db;
 use crate::services::ai::AiProvider;
 use crate::services::auth_code::AuthCodeService;
 use crate::services::chat_message::ChatMessageService;
@@ -15,15 +16,12 @@ use crate::services::sse_notifications::SseNotificationService;
 use crate::services::token::TokenService;
 use crate::services::tools_generation::ToolsGenerationService;
 use metrics_exporter_prometheus::PrometheusHandle;
-use redis::aio::ConnectionManager;
-use sqlx::MySqlPool;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
-    pub pool: MySqlPool,
-    pub redis: ConnectionManager,
+    pub db: Db,
     pub prometheus: PrometheusHandle,
     pub ai: Arc<dyn AiProvider>,
     pub extractor: Arc<dyn ContentExtractor>,
@@ -45,34 +43,33 @@ pub struct AppState {
 impl AppState {
     pub fn build(
         config: AppConfig,
-        pool: MySqlPool,
-        redis: ConnectionManager,
+        db: Db,
         prometheus: PrometheusHandle,
         ai: Arc<dyn AiProvider>,
         extractor: Arc<dyn ContentExtractor>,
         email_sender: Arc<dyn EmailSender>,
     ) -> Self {
-        let token_service = TokenService::new(redis.clone(), &config);
-        let rate_limit = RateLimitService::new(redis.clone(), &config);
+        let token_service = TokenService::new(db.clone(), &config);
+        let rate_limit = RateLimitService::new(db.clone(), &config);
         let auth_code = AuthCodeService::new(
-            pool.clone(),
-            redis.clone(),
+            db.clone(),
             token_service.clone(),
             email_sender.clone(),
             rate_limit.clone(),
             &config,
         );
-        let sse_notifications = SseNotificationService::new(redis.clone());
-        let chunk_indexing = ChunkIndexingService::new(pool.clone());
-        let retrieval = RetrievalService::new(pool.clone());
-        let notebook_context = NotebookContextService::new(pool.clone(), retrieval.clone());
+        let sse_notifications =
+            SseNotificationService::new(db.clone(), config.supports_live_queries());
+        let chunk_indexing = ChunkIndexingService::new(db.clone());
+        let retrieval = RetrievalService::new(db.clone());
+        let notebook_context = NotebookContextService::new(db.clone(), retrieval.clone());
         let example_questions =
             ExampleQuestionService::new(notebook_context.clone(), ai.clone());
         let learning_memory =
-            LearningMemoryService::new(pool.clone(), sse_notifications.clone());
-        let chat_messages = ChatMessageService::new(pool.clone());
+            LearningMemoryService::new(db.clone(), sse_notifications.clone());
+        let chat_messages = ChatMessageService::new(db.clone());
         let source_jobs = SourceJobService::new(
-            pool.clone(),
+            db.clone(),
             extractor.clone(),
             chunk_indexing.clone(),
             notebook_context.clone(),
@@ -81,7 +78,7 @@ impl AppState {
             &config,
         );
         let tools_generation = ToolsGenerationService::new(
-            pool.clone(),
+            db.clone(),
             retrieval.clone(),
             notebook_context.clone(),
             learning_memory.clone(),
@@ -92,8 +89,7 @@ impl AppState {
 
         Self {
             config: Arc::new(config),
-            pool,
-            redis,
+            db,
             prometheus,
             ai,
             extractor,

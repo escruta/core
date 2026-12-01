@@ -1,88 +1,293 @@
-use crate::config::AppConfig;
-use sqlx::migrate::Migrator;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
-use sqlx::MySqlPool;
-use std::str::FromStr;
+use crate::config::{AppConfig, DbAuthLevel};
+use chrono::{DateTime, Utc};
+use rand::Rng;
+use std::sync::Arc;
 use std::time::Duration;
+use surrealdb::engine::any::{self, Any};
+use surrealdb::opt::auth::{Database, Namespace, Root};
+use surrealdb::opt::Config;
+use surrealdb::types::{RecordId, RecordIdKey, SurrealValue, ToSql};
+use surrealdb::{IndexedResults, Surreal};
+use uuid::Uuid;
 
-pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+pub type Db = Arc<Surreal<Any>>;
 
-pub async fn create_pool(config: &AppConfig) -> anyhow::Result<MySqlPool> {
-    let url = config.mysql_connection_url()?;
-    let options = MySqlConnectOptions::from_str(&url)?;
+const MIGRATIONS: &[(&str, &str, &str)] = &[(
+    "0001_initial_schema",
+    "Initial SurrealDB 4 schema",
+    include_str!("../migrations/0001_initial_schema.surql"),
+)];
 
-    let pool = MySqlPoolOptions::new()
-        .max_connections(config.db_pool_size)
-        .min_connections(config.db_pool_size.min(5))
-        .acquire_timeout(Duration::from_secs(5))
-        .max_lifetime(Duration::from_secs(1800))
-        .test_before_acquire(true)
-        .connect_with(options)
-        .await?;
-
-    Ok(pool)
+#[derive(Debug, SurrealValue)]
+struct MigrationRecord {
+    #[allow(dead_code)]
+    id: RecordId,
+    #[allow(dead_code)]
+    description: String,
+    #[allow(dead_code)]
+    applied_at: DateTime<Utc>,
 }
 
-/// Runs SQLx migrations, gracefully adopting databases that were previously
-/// initialized by Flyway (`V1__initial_schema.sql`) so existing deployments
-/// upgrade cleanly without failing on existing tables.
-pub async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
-    let users_exists: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'users'",
-    )
-    .fetch_one(pool)
-    .await?;
+#[derive(Debug, SurrealValue)]
+struct CountRow {
+    count: i64,
+}
 
-    if users_exists.0 > 0 {
-        let sqlx_table_exists: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '_sqlx_migrations'",
-        )
-        .fetch_one(pool)
-        .await?;
+/// Connects to SurrealDB 4 (including SurrealDB Earth over `wss://` or `https://`,
+/// self-hosted SurrealDB 4 over `ws://`/`http://`, or embedded `mem://` in tests).
+///
+/// Retries transient startup / Earth cold-start `503` responses with exponential backoff.
+pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
+    let endpoint = config.surreal_endpoint()?;
+    let is_local_mem = endpoint == "memory"
+        || endpoint.starts_with("memory?")
+        || endpoint.starts_with("mem://");
 
-        let needs_baseline = if sqlx_table_exists.0 == 0 {
-            true
-        } else {
-            let count: (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 1")
-                    .fetch_one(pool)
-                    .await?;
-            count.0 == 0
-        };
+    let delays_ms = [150u64, 300, 600, 1_200, 2_000, 3_000];
+    let mut attempt = 0usize;
 
-        if needs_baseline
-            && let Some(first) = MIGRATOR.iter().find(|m| m.version == 1) {
-                sqlx::query(
-                    r#"
-                    CREATE TABLE IF NOT EXISTS _sqlx_migrations (
-                        version BIGINT PRIMARY KEY,
-                        description TEXT NOT NULL,
-                        installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                        success BOOLEAN NOT NULL,
-                        checksum BLOB NOT NULL,
-                        execution_time BIGINT NOT NULL
-                    )
-                    "#,
-                )
-                .execute(pool)
-                .await?;
-
-                sqlx::query(
-                    r#"
-                    INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-                    VALUES (?, ?, TRUE, ?, 0)
-                    "#,
-                )
-                .bind(first.version)
-                .bind(first.description.as_ref())
-                .bind(first.checksum.as_ref())
-                .execute(pool)
-                .await?;
-
-                tracing::info!("Baselined existing Flyway schema into _sqlx_migrations (version 1)");
+    loop {
+        match connect_once(&endpoint, is_local_mem, config).await {
+            Ok(db) => return Ok(Arc::new(db)),
+            Err(err) => {
+                if attempt < delays_ms.len() && is_retryable_error(&err) {
+                    let jitter = rand::rng().random_range(0..=150);
+                    let delay = Duration::from_millis(delays_ms[attempt] + jitter);
+                    tracing::warn!(
+                        "SurrealDB connection attempt {} failed ({}); retrying in {:?}...",
+                        attempt + 1,
+                        err,
+                        delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
             }
+        }
+    }
+}
+
+async fn connect_once(
+    endpoint: &str,
+    is_local_mem: bool,
+    config: &AppConfig,
+) -> anyhow::Result<Surreal<Any>> {
+    let surreal_cfg = Config::new()
+        .query_timeout(Duration::from_secs(30))
+        .transaction_timeout(Duration::from_secs(30));
+
+    let db = any::connect((endpoint.to_string(), surreal_cfg)).await?;
+
+    if !is_local_mem {
+        let token = config.db_token.trim();
+        if !token.is_empty() {
+            db.authenticate(token).await?;
+        } else if !config.db_user.trim().is_empty() {
+            match config.db_auth_level {
+                DbAuthLevel::Root => {
+                    db.signin(Root {
+                        username: config.db_user.clone(),
+                        password: config.db_password.clone(),
+                    })
+                    .await?;
+                }
+                DbAuthLevel::Namespace => {
+                    db.signin(Namespace {
+                        namespace: config.db_namespace.clone(),
+                        username: config.db_user.clone(),
+                        password: config.db_password.clone(),
+                    })
+                    .await?;
+                }
+                DbAuthLevel::Database => {
+                    db.signin(Database {
+                        namespace: config.db_namespace.clone(),
+                        database: config.db_database.clone(),
+                        username: config.db_user.clone(),
+                        password: config.db_password.clone(),
+                    })
+                    .await?;
+                }
+                DbAuthLevel::None => {}
+            }
+        }
     }
 
-    MIGRATOR.run(pool).await?;
+    db.use_ns(&config.db_namespace)
+        .use_db(&config.db_database)
+        .await?;
+
+    Ok(db)
+}
+
+fn is_retryable_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("503")
+        || msg.contains("507")
+        || msg.contains("temporarily")
+        || msg.contains("busy")
+        || msg.contains("connection refused")
+        || msg.contains("timed out")
+        || msg.contains("reset")
+        || msg.contains("conflict")
+        || msg.contains("can be retried")
+        || msg.contains("failed transaction")
+}
+
+/// Applies embedded SurrealQL migrations atomically and idempotently.
+///
+/// Each migration executes inside a single `BEGIN TRANSACTION ... COMMIT TRANSACTION`
+/// block (the recommended pattern for SurrealDB Earth so schema commits in one durable
+/// round trip) and is recorded in `_migrations`. Retries transient write conflicts when
+/// multiple instances boot against a fresh database simultaneously.
+pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
+    let delays_ms = [100u64, 250, 500, 1_000, 1_500, 2_500, 3_500];
+
+    for &(version, description, sql) in MIGRATIONS {
+        let mut attempt = 0usize;
+        loop {
+            if is_migration_applied(db, version).await {
+                break;
+            }
+
+            let apply_res: anyhow::Result<()> = async {
+                let mut res = db.query(sql).await?;
+                let errors = res.take_errors();
+                if !errors.is_empty()
+                    && let Some(root_err) = errors
+                        .values()
+                        .find(|e| !e.message().contains("not executed due to a failed transaction"))
+                        .or_else(|| errors.values().next())
+                {
+                    return Err(anyhow::anyhow!(root_err.clone()));
+                }
+                db.query(
+                    "UPSERT $id CONTENT { description: $description, applied_at: time::now() } RETURN NONE",
+                )
+                .bind(("id", rid_str("_migrations", version)))
+                .bind(("description", description.to_string()))
+                .await?
+                .check()?;
+                Ok(())
+            }
+            .await;
+
+            match apply_res {
+                Ok(()) => {
+                    tracing::info!("Applied SurrealDB migration {} ({})", version, description);
+                    break;
+                }
+                Err(err) if attempt < delays_ms.len() && is_retryable_error(&err) => {
+                    let jitter = rand::rng().random_range(25..=300);
+                    let delay = Duration::from_millis(delays_ms[attempt] + jitter);
+                    tracing::warn!(
+                        "Migration {} encountered retryable conflict ({}); retrying in {:?}...",
+                        version,
+                        err,
+                        delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     Ok(())
+}
+
+async fn is_migration_applied(db: &Db, version: &str) -> bool {
+    let res = db
+        .query("SELECT * FROM ONLY $id")
+        .bind(("id", rid_str("_migrations", version)))
+        .await;
+    match res {
+        Ok(mut resp) => resp
+            .take::<Option<MigrationRecord>>(0)
+            .ok()
+            .flatten()
+            .is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Checks SurrealDB connectivity and query execution.
+pub async fn health_check(db: &Db) -> bool {
+    match db.query("RETURN 1").await {
+        Ok(res) => res.check().is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Builds a `RecordId` with a UUID string key.
+pub fn rid(table: &'static str, id: Uuid) -> RecordId {
+    RecordId::new(table, id.to_string())
+}
+
+/// Builds a `RecordId` with a string key.
+pub fn rid_str(table: &'static str, id: impl Into<String>) -> RecordId {
+    RecordId::new(table, id.into())
+}
+
+/// Builds a `RecordId` with an integer key (used for `messages`).
+pub fn rid_i64(table: &'static str, id: i64) -> RecordId {
+    RecordId::new(table, id)
+}
+
+/// Extracts the key of a `RecordId` as a plain `String` without table prefix.
+pub fn record_id_to_string(id: &RecordId) -> String {
+    match &id.key {
+        RecordIdKey::String(s) => s.clone(),
+        RecordIdKey::Uuid(u) => u.to_string(),
+        RecordIdKey::Number(n) => n.to_string(),
+        other => other.to_sql(),
+    }
+}
+
+/// Extracts a `Uuid` from a `RecordId` key.
+pub fn record_id_to_uuid(id: &RecordId) -> anyhow::Result<Uuid> {
+    match &id.key {
+        RecordIdKey::Uuid(u) => Ok(Uuid::from_bytes(*u.as_bytes())),
+        RecordIdKey::String(s) => Uuid::parse_str(s)
+            .map_err(|e| anyhow::anyhow!("Invalid UUID in record id {}: {e}", id.to_sql())),
+        other => anyhow::bail!(
+            "Expected UUID key in record id {}, got {}",
+            id.to_sql(),
+            other.to_sql()
+        ),
+    }
+}
+
+/// Extracts an `i64` from a numeric `RecordId` key.
+pub fn record_id_to_i64(id: &RecordId) -> anyhow::Result<i64> {
+    match &id.key {
+        RecordIdKey::Number(n) => Ok(*n),
+        RecordIdKey::String(s) => s
+            .parse::<i64>()
+            .map_err(|e| anyhow::anyhow!("Invalid integer in record id {}: {e}", id.to_sql())),
+        other => anyhow::bail!(
+            "Expected integer key in record id {}, got {}",
+            id.to_sql(),
+            other.to_sql()
+        ),
+    }
+}
+
+/// Reads the count from a `SELECT count() FROM ... GROUP ALL` statement result,
+/// safely returning `0` when no rows matched (empty array).
+pub fn take_count(res: &mut IndexedResults, idx: usize) -> Result<i64, surrealdb::Error> {
+    let row: Option<CountRow> = res.take(idx)?;
+    Ok(row.map(|r| r.count).unwrap_or(0))
+}
+
+/// Returns `true` when a `surrealdb::Error` represents a unique-index or duplicate-record conflict.
+pub fn is_unique_violation(err: &surrealdb::Error) -> bool {
+    if err.is_already_exists() {
+        return true;
+    }
+    let msg = err.message().to_ascii_lowercase();
+    msg.contains("already contains") || msg.contains("already exists")
 }

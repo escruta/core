@@ -1,6 +1,7 @@
+use crate::db::{rid, Db};
 use crate::error::AppResult;
+use crate::models::DbSourceChunk;
 use regex::Regex;
-use sqlx::{MySql, MySqlPool, QueryBuilder};
 use std::sync::LazyLock;
 use uuid::Uuid;
 
@@ -13,12 +14,12 @@ static PARAGRAPH_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n"
 
 #[derive(Clone)]
 pub struct ChunkIndexingService {
-    pool: MySqlPool,
+    db: Db,
 }
 
 impl ChunkIndexingService {
-    pub fn new(pool: MySqlPool) -> Self {
-        Self { pool }
+    pub fn new(db: Db) -> Self {
+        Self { db }
     }
 
     pub async fn index_source(
@@ -29,40 +30,55 @@ impl ChunkIndexingService {
         link: Option<&str>,
         content: &str,
     ) -> AppResult<()> {
-        let mut tx = self.pool.begin().await?;
-
-        sqlx::query("DELETE FROM source_chunks WHERE source_id = ?")
-            .bind(source_id)
-            .execute(&mut *tx)
-            .await?;
+        let source_rid = rid("sources", source_id);
+        let notebook_rid = rid("notebooks", notebook_id);
 
         if content.trim().is_empty() {
-            tx.commit().await?;
+            self.db
+                .query("DELETE FROM source_chunks WHERE source = $source RETURN NONE")
+                .bind(("source", source_rid))
+                .await?
+                .check()?;
             return Ok(());
         }
 
         let parts = split_content(content);
-        let safe_title = title.unwrap_or("Untitled");
+        let safe_title = title.unwrap_or("Untitled").to_string();
+        let link_owned = link.map(ToString::to_string);
+
+        let mut sql = String::from(
+            "BEGIN TRANSACTION;\nDELETE FROM source_chunks WHERE source = $source RETURN NONE;\n",
+        );
+        let mut batches: Vec<(String, Vec<DbSourceChunk>)> = Vec::new();
 
         for (batch_idx, batch) in parts.chunks(BATCH_SIZE).enumerate() {
             let base_index = batch_idx * BATCH_SIZE;
-            let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
-                "INSERT INTO source_chunks (id, source_id, notebook_id, chunk_index, title, link, content) ",
-            );
-            qb.push_values(batch.iter().enumerate(), |mut b, (offset, text)| {
-                let chunk_id = Uuid::now_v7();
-                b.push_bind(chunk_id)
-                    .push_bind(source_id)
-                    .push_bind(notebook_id)
-                    .push_bind((base_index + offset) as i32)
-                    .push_bind(safe_title)
-                    .push_bind(link)
-                    .push_bind(text.as_str());
-            });
-            qb.build().execute(&mut *tx).await?;
-        }
+            let param = format!("batch_{batch_idx}");
+            sql.push_str(&format!("INSERT INTO source_chunks ${param} RETURN NONE;\n"));
 
-        tx.commit().await?;
+            let docs: Vec<DbSourceChunk> = batch
+                .iter()
+                .enumerate()
+                .map(|(offset, text)| DbSourceChunk {
+                    id: rid("source_chunks", Uuid::now_v7()),
+                    source: source_rid.clone(),
+                    notebook: notebook_rid.clone(),
+                    chunk_index: (base_index + offset) as i32,
+                    title: safe_title.clone(),
+                    link: link_owned.clone(),
+                    content: text.clone(),
+                })
+                .collect();
+            batches.push((param, docs));
+        }
+        sql.push_str("COMMIT TRANSACTION;");
+
+        let mut query = self.db.query(sql).bind(("source", source_rid));
+        for (param, docs) in batches {
+            query = query.bind((param, docs));
+        }
+        query.await?.check()?;
+
         Ok(())
     }
 }

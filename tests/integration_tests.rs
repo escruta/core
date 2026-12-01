@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, OnceCell};
+use tokio::sync::mpsc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -164,8 +164,6 @@ impl AiProvider for MockAiProvider {
 
 // ======================== Test Harness ========================
 
-static DB_INIT: OnceCell<()> = OnceCell::const_new();
-
 struct TestEnv {
     app: Router,
     state: AppState,
@@ -175,61 +173,48 @@ struct TestEnv {
 }
 
 async fn setup_test_env() -> TestEnv {
+    setup_test_env_with_rate_limit(false).await
+}
+
+async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .try_init();
     let mut config = AppConfig::from_env();
+    let default_url = if cfg!(feature = "embedded") {
+        "mem://"
+    } else {
+        "ws://127.0.0.1:8000"
+    };
     config.db_url = std::env::var("ESCRUTA_TEST_DB_URL")
-        .unwrap_or_else(|_| "jdbc:mariadb://127.0.0.1:3306/escruta_test".to_string());
-    config.db_user = std::env::var("ESCRUTA_TEST_DB_USER").unwrap_or_else(|_| "root".to_string());
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_url.to_string());
+    config.db_namespace = std::env::var("ESCRUTA_TEST_DB_NAMESPACE")
+        .unwrap_or_else(|_| "test".to_string());
+    // Isolate every test in its own database so tests run in parallel cleanly.
+    config.db_database = std::env::var("ESCRUTA_TEST_DB_DATABASE")
+        .unwrap_or_else(|_| format!("escruta_test_{}", Uuid::new_v4().simple()));
+    config.db_user =
+        std::env::var("ESCRUTA_TEST_DB_USER").unwrap_or_else(|_| "root".to_string());
     config.db_password =
-        std::env::var("ESCRUTA_TEST_DB_PASSWORD").unwrap_or_else(|_| "1234".to_string());
-    config.rate_limit_enabled = false;
+        std::env::var("ESCRUTA_TEST_DB_PASSWORD").unwrap_or_else(|_| "root".to_string());
+    config.db_token = std::env::var("ESCRUTA_TEST_DB_TOKEN").unwrap_or_default();
+    config.rate_limit_enabled = rate_limit_enabled;
+    config.rate_limit_auth = 2;
+    config.rate_limit_window_seconds = 60;
     config.uploads_dir = std::env::temp_dir().join("escruta-rust-test-uploads");
 
-    let pool = db::create_pool(&config)
+    let database = db::connect(&config)
         .await
-        .expect("MariaDB escruta_test must be reachable for integration tests");
+        .expect("SurrealDB 4 must be reachable for integration tests (start via `docker compose up -d` or pass `--features embedded`)");
 
-    DB_INIT
-        .get_or_init(|| async {
-            // Reset escruta_test schema cleanly once per test binary run
-            let tables = [
-                "source_chunks",
-                "source_jobs",
-                "messages",
-                "conversations",
-                "generation_jobs",
-                "notebook_learning_memories",
-                "notes",
-                "note_groups",
-                "sources",
-                "source_groups",
-                "notebooks",
-                "folders",
-                "users",
-                "_sqlx_migrations",
-                "flyway_schema_history",
-            ];
-            let _ = sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
-                .execute(&pool)
-                .await;
-            for t in tables {
-                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`"))
-                    .execute(&pool)
-                    .await;
-            }
-            let _ = sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
-                .execute(&pool)
-                .await;
-            db::run_migrations(&pool)
-                .await
-                .expect("migrations should run cleanly on escruta_test");
-        })
-        .await;
-
-    let redis_url = config.redis_url();
-    let redis_client = redis::Client::open(redis_url).expect("valid redis url");
-    let redis = redis::aio::ConnectionManager::new(redis_client)
+    db::run_migrations(&database)
         .await
-        .expect("Redis must be reachable for integration tests");
+        .expect("SurrealDB 4 migrations should run cleanly");
 
     let ai = Arc::new(MockAiProvider::default());
     let extractor = Arc::new(MockContentExtractor::default());
@@ -238,8 +223,7 @@ async fn setup_test_env() -> TestEnv {
 
     let state = AppState::build(
         config,
-        pool,
-        redis,
+        database,
         prometheus,
         ai.clone(),
         extractor.clone(),
@@ -1697,7 +1681,7 @@ async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
     assert!(body.is_empty());
 
     // 6. Re-running migrations on an already-migrated DB is idempotent
-    db::run_migrations(&env.state.pool)
+    db::run_migrations(&env.state.db)
         .await
         .expect("run_migrations must be idempotent");
 
@@ -1707,6 +1691,201 @@ async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
 
     let (status, _) = send_json(&env.app, Method::GET, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
+    let env = setup_test_env_with_rate_limit(true).await;
+
+    // 1. SurrealDB-backed fixed-window rate limiting enforces 429 on 3rd auth request (limit = 2)
+    let rl_email = format!("ratelimit-{}@example.com", Uuid::new_v4());
+    for expected in [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let (status, _) = send_json(
+            &env.app,
+            Method::POST,
+            "/auth/request-code",
+            None,
+            Some(json!({ "email": rl_email })),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+
+    // 2. Register user, create folder + notebook + source_group + text source
+    let (_, token) = register_user(&env, "SurrealDB 4 Tester").await;
+
+    let (status, fbody) = send_json(
+        &env.app,
+        Method::POST,
+        "/folders",
+        Some(&token),
+        Some(json!({ "title": "Databases", "color": "#ff00aa" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let folder_id = serde_json::from_str::<Value>(&fbody).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, nbody) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "SurrealDB 4 Research", "folderId": folder_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let nb_id = serde_json::from_str::<Value>(&nbody).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nb_uuid = Uuid::parse_str(&nb_id).unwrap();
+
+    // Deleting folder unsets notebook.folder via REFERENCE ON DELETE UNSET
+    let (status, _) = send_json(
+        &env.app,
+        Method::DELETE,
+        &format!("/folders/{folder_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, list_body) =
+        send_json(&env.app, Method::GET, "/notebooks", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let nbs: Vec<Value> = serde_json::from_str(&list_body).unwrap();
+    assert!(nbs[0]["folderId"].is_null());
+
+    // Create source group, attach source, delete source group -> source survives with groupId: null
+    let (status, sg_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/source-groups"),
+        Some(&token),
+        Some(json!({ "title": "Papers", "color": "#22c55e" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sg_id = serde_json::from_str::<Value>(&sg_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, s_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "SurrealDB Earth Architecture",
+            "content": "SurrealDB Earth runs serverless on Cloudflare with transactional cells and BM25 full-text search ranking.",
+            "groupId": sg_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let source_id = serde_json::from_str::<Value>(&s_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, sb) = send_json(
+            &env.app,
+            Method::GET,
+            &format!("/notebooks/{nb_id}/sources/{source_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        if serde_json::from_str::<Value>(&sb).unwrap()["status"] == "READY" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let (status, _) = send_json(
+        &env.app,
+        Method::DELETE,
+        &format!("/notebooks/{nb_id}/source-groups/{sg_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, s_after) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/sources/{source_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::from_str::<Value>(&s_after).unwrap()["groupId"].is_null());
+
+    // 3. SurrealDB 4 BM25 FULLTEXT search (@1,OR@) finds matching chunks
+    let hits = env
+        .state
+        .retrieval
+        .search(nb_uuid, None, "Cloudflare transactional unrelatedterm", 5)
+        .await;
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].text.contains("SurrealDB Earth"));
+
+    // 4. Cross-instance LIVE SELECT SSE fan-out delivers events across two SseNotificationService nodes
+    if env.state.config.supports_live_queries() {
+        use escruta_core::services::sse_notifications::SseNotificationService;
+        use axum::response::IntoResponse;
+
+        let node_b = SseNotificationService::new(env.state.db.clone(), true);
+        node_b.spawn_live_listener();
+        // Give LIVE SELECT subscription a moment to register
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let target_user = Uuid::new_v4();
+        let sse_resp = node_b.register(target_user).into_response();
+        let mut body_stream = sse_resp.into_body();
+
+        env.state.sse_notifications.publish(
+            target_user,
+            "source.updated",
+            &json!({ "status": "READY" }),
+        );
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), body_stream.frame())
+            .await
+            .expect("timed out waiting for LIVE SELECT SSE event")
+            .expect("stream ended")
+            .expect("frame error");
+        let text = String::from_utf8_lossy(frame.data_ref().unwrap()).to_string();
+        assert!(text.contains("event:source.updated"));
+        assert!(text.contains("\"READY\""));
+        node_b.close_all();
+    }
+
+    // 5. Diamond cascade delete on user removes notebook, sources, chunks, and tokens cleanly
+    let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let mut remaining = env
+        .state
+        .db
+        .query("SELECT * FROM source_chunks WHERE notebook = $nb")
+        .bind(("nb", escruta_core::db::rid("notebooks", nb_uuid)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let chunks: Vec<surrealdb::types::Value> = remaining.take(0).unwrap();
+    assert!(chunks.is_empty(), "chunks should cascade-delete with user");
 }
 
 async fn await_tool_job(env: &TestEnv, token: &str, nb_id: &str, job_id: &str) {

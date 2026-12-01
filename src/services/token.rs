@@ -1,37 +1,33 @@
 use crate::config::AppConfig;
-use crate::models::AccessTokenRecord;
+use crate::db::{record_id_to_string, rid, rid_str, Db};
+use crate::models::{AccessTokenRecord, DbAccessToken};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use moka::future::Cache;
 use rand::RngCore;
-use redis::aio::ConnectionManager;
-use redis::AsyncCommands;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_USER_AGENT_LENGTH: usize = 500;
-const TOKEN_KEY_PREFIX: &str = "escruta:access_tokens:";
-const USER_INDEX_PREFIX: &str = "escruta:access_tokens:user:";
-const SESSION_INDEX_PREFIX: &str = "escruta:access_tokens:session:";
 
 #[derive(Clone)]
 pub struct TokenService {
-    redis: ConnectionManager,
+    db: Db,
     session_expiration_seconds: u64,
     validation_cache: Cache<String, AccessTokenRecord>,
 }
 
 impl TokenService {
-    pub fn new(redis: ConnectionManager, config: &AppConfig) -> Self {
+    pub fn new(db: Db, config: &AppConfig) -> Self {
         let validation_cache = Cache::builder()
             .max_capacity(20_000)
             .time_to_live(Duration::from_secs(3))
             .build();
 
         Self {
-            redis,
+            db,
             session_expiration_seconds: config.session_expiration_seconds,
             validation_cache,
         }
@@ -57,32 +53,38 @@ impl TokenService {
             .filter(|ua| !ua.is_empty())
             .map(|ua| ua.chars().take(MAX_USER_AGENT_LENGTH).collect::<String>());
 
-        let stored_record = AccessTokenRecord {
-            token: hashed_token.clone(),
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    user: $user,
+                    session_id: $session_id,
+                    created_at: $created_at,
+                    expires_at: $expires_at,
+                    user_agent: $user_agent,
+                    ip_address: $ip_address
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid_str("access_tokens", &hashed_token)))
+            .bind(("user", rid("users", user_id)))
+            .bind(("session_id", session_id.clone()))
+            .bind(("created_at", now))
+            .bind(("expires_at", expires_at))
+            .bind(("user_agent", sanitized_ua.clone()))
+            .bind(("ip_address", ip_address.clone()))
+            .await?
+            .check()?;
+
+        Ok(AccessTokenRecord {
+            token: raw_token,
             user_id,
-            session_id: session_id.clone(),
+            session_id,
             created_at: now,
             expires_at,
             user_agent: sanitized_ua,
             ip_address,
-        };
-
-        let json = serde_json::to_string(&stored_record)?;
-        let ttl = self.session_expiration_seconds;
-
-        let mut conn = self.redis.clone();
-        let token_key = format!("{TOKEN_KEY_PREFIX}{hashed_token}");
-        let user_key = format!("{USER_INDEX_PREFIX}{user_id}");
-        let session_key = format!("{SESSION_INDEX_PREFIX}{session_id}");
-
-        let _: () = conn.set_ex(&token_key, json, ttl).await?;
-        let _: () = conn.set_ex(&session_key, &hashed_token, ttl).await?;
-        let _: () = conn.sadd(&user_key, &hashed_token).await?;
-        let _: () = conn.expire(&user_key, ttl as i64 + 60).await?;
-
-        let mut returned = stored_record;
-        returned.token = raw_token;
-        Ok(returned)
+        })
     }
 
     pub async fn validate_token(&self, raw_token: &str) -> Option<AccessTokenRecord> {
@@ -93,13 +95,27 @@ impl TokenService {
             return (cached.expires_at > now).then_some(cached);
         }
 
-        let mut conn = self.redis.clone();
-        let token_key = format!("{TOKEN_KEY_PREFIX}{hashed_token}");
-        let json: Option<String> = conn.get(&token_key).await.ok()?;
-        let json = json?;
-        let record: AccessTokenRecord = serde_json::from_str(&json).ok()?;
+        let token_rid = rid_str("access_tokens", &hashed_token);
+        let mut res = self
+            .db
+            .query("SELECT * FROM ONLY $id")
+            .bind(("id", token_rid.clone()))
+            .await
+            .ok()?
+            .check()
+            .ok()?;
+
+        let db_row: Option<DbAccessToken> = res.take(0).ok()?;
+        let record = AccessTokenRecord::try_from(db_row?).ok()?;
 
         if record.expires_at <= now {
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                let _ = db
+                    .query("DELETE $id RETURN NONE")
+                    .bind(("id", token_rid))
+                    .await;
+            });
             return None;
         }
 
@@ -110,100 +126,95 @@ impl TokenService {
     }
 
     pub async fn list_sessions(&self, user_id: Uuid) -> Vec<AccessTokenRecord> {
-        let mut conn = self.redis.clone();
-        let user_key = format!("{USER_INDEX_PREFIX}{user_id}");
-        let hashes: Vec<String> = conn.smembers(&user_key).await.unwrap_or_default();
-        if hashes.is_empty() {
-            return Vec::new();
-        }
-
-        let keys: Vec<String> = hashes
-            .iter()
-            .map(|h| format!("{TOKEN_KEY_PREFIX}{h}"))
-            .collect();
-        let values: Vec<Option<String>> = conn.mget(&keys).await.unwrap_or_default();
-
         let now = Utc::now();
-        let mut active = Vec::new();
-        let mut stale_hashes = Vec::new();
+        let Ok(res) = self
+            .db
+            .query("SELECT * FROM access_tokens WHERE user = $user ORDER BY created_at DESC")
+            .bind(("user", rid("users", user_id)))
+            .await
+        else {
+            return Vec::new();
+        };
+        let Ok(mut res) = res.check() else {
+            return Vec::new();
+        };
+        let rows: Vec<DbAccessToken> = res.take(0).unwrap_or_default();
 
-        for (hash, val_opt) in hashes.into_iter().zip(values) {
-            match val_opt
-                .and_then(|s| serde_json::from_str::<AccessTokenRecord>(&s).ok())
-                .filter(|r| r.expires_at > now && r.user_id == user_id)
-            {
-                Some(rec) => active.push(rec),
-                None => stale_hashes.push(hash),
+        let mut active = Vec::new();
+        let mut expired_ids = Vec::new();
+
+        for row in rows {
+            if row.expires_at <= now {
+                expired_ids.push(row.id);
+            } else if let Ok(rec) = AccessTokenRecord::try_from(row) {
+                active.push(rec);
             }
         }
 
-        if !stale_hashes.is_empty() {
-            let _: Result<(), _> = conn.srem(&user_key, stale_hashes).await;
+        if !expired_ids.is_empty() {
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                for id in expired_ids {
+                    let _ = db.query("DELETE $id RETURN NONE").bind(("id", id)).await;
+                }
+            });
         }
 
         active
     }
 
     pub async fn revoke_session(&self, user_id: Uuid, session_id: &str) -> bool {
-        let mut conn = self.redis.clone();
-        let session_key = format!("{SESSION_INDEX_PREFIX}{session_id}");
-        let hashed_opt: Option<String> = conn.get(&session_key).await.ok().flatten();
-        let Some(hashed_token) = hashed_opt else {
-            return false;
-        };
-
-        let token_key = format!("{TOKEN_KEY_PREFIX}{hashed_token}");
-        let json: Option<String> = conn.get(&token_key).await.ok().flatten();
-        let Some(record) = json.and_then(|s| serde_json::from_str::<AccessTokenRecord>(&s).ok())
+        let Ok(res) = self
+            .db
+            .query(
+                "DELETE FROM access_tokens WHERE user = $user AND session_id = $session_id RETURN BEFORE",
+            )
+            .bind(("user", rid("users", user_id)))
+            .bind(("session_id", session_id.to_string()))
+            .await
         else {
-            let _: Result<(), _> = conn.del(&session_key).await;
+            return false;
+        };
+        let Ok(mut res) = res.check() else {
             return false;
         };
 
-        if record.user_id != user_id {
+        let deleted: Vec<DbAccessToken> = res.take(0).unwrap_or_default();
+        if deleted.is_empty() {
             return false;
         }
 
-        let user_key = format!("{USER_INDEX_PREFIX}{user_id}");
-        let _: Result<(), _> = conn.del(&[&token_key, &session_key]).await;
-        let _: Result<(), _> = conn.srem(&user_key, &hashed_token).await;
-        self.validation_cache.invalidate(&hashed_token).await;
+        for row in deleted {
+            let hash = record_id_to_string(&row.id);
+            self.validation_cache.invalidate(&hash).await;
+        }
         true
     }
 
     pub async fn invalidate_token(&self, raw_token: &str) {
         let hashed_token = hash_sha256_hex(raw_token);
-        let mut conn = self.redis.clone();
-        let token_key = format!("{TOKEN_KEY_PREFIX}{hashed_token}");
-
-        if let Ok(Some(json)) = conn.get::<_, Option<String>>(&token_key).await
-            && let Ok(record) = serde_json::from_str::<AccessTokenRecord>(&json) {
-                let user_key = format!("{USER_INDEX_PREFIX}{}", record.user_id);
-                let session_key = format!("{SESSION_INDEX_PREFIX}{}", record.session_id);
-                let _: Result<(), _> = conn.del(&session_key).await;
-                let _: Result<(), _> = conn.srem(&user_key, &hashed_token).await;
-            }
-
-        let _: Result<(), _> = conn.del(&token_key).await;
+        let _ = self
+            .db
+            .query("DELETE $id RETURN NONE")
+            .bind(("id", rid_str("access_tokens", &hashed_token)))
+            .await;
         self.validation_cache.invalidate(&hashed_token).await;
     }
 
     pub async fn delete_all_for_user(&self, user_id: Uuid) {
-        let mut conn = self.redis.clone();
-        let user_key = format!("{USER_INDEX_PREFIX}{user_id}");
-        let hashes: Vec<String> = conn.smembers(&user_key).await.unwrap_or_default();
-
-        for hash in &hashes {
-            let token_key = format!("{TOKEN_KEY_PREFIX}{hash}");
-            if let Ok(Some(json)) = conn.get::<_, Option<String>>(&token_key).await
-                && let Ok(record) = serde_json::from_str::<AccessTokenRecord>(&json) {
-                    let session_key = format!("{SESSION_INDEX_PREFIX}{}", record.session_id);
-                    let _: Result<(), _> = conn.del(&session_key).await;
-                }
-            let _: Result<(), _> = conn.del(&token_key).await;
-            self.validation_cache.invalidate(hash).await;
+        if let Ok(res) = self
+            .db
+            .query("DELETE FROM access_tokens WHERE user = $user RETURN BEFORE")
+            .bind(("user", rid("users", user_id)))
+            .await
+            && let Ok(mut res) = res.check()
+        {
+            let deleted: Vec<DbAccessToken> = res.take(0).unwrap_or_default();
+            for row in deleted {
+                let hash = record_id_to_string(&row.id);
+                self.validation_cache.invalidate(&hash).await;
+            }
         }
-        let _: Result<(), _> = conn.del(&user_key).await;
     }
 }
 

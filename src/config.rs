@@ -2,16 +2,35 @@ use std::env;
 use std::path::PathBuf;
 use url::Url;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbAuthLevel {
+    Root,
+    Namespace,
+    Database,
+    None,
+}
+
+impl DbAuthLevel {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ns" | "namespace" => Self::Namespace,
+            "db" | "database" => Self::Database,
+            "none" | "anonymous" => Self::None,
+            _ => Self::Root,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub port: u16,
     pub db_url: String,
+    pub db_namespace: String,
+    pub db_database: String,
     pub db_user: String,
     pub db_password: String,
-    pub db_pool_size: u32,
-    pub kv_host: String,
-    pub kv_port: u16,
-    pub kv_password: String,
+    pub db_token: String,
+    pub db_auth_level: DbAuthLevel,
     pub ai_base_url: String,
     pub ai_api_key: String,
     pub ai_model: String,
@@ -52,13 +71,13 @@ impl AppConfig {
 
         Self {
             port,
-            db_url: env_string("ESCRUTA_DB_URL", "jdbc:mariadb://localhost:3306/escruta"),
+            db_url: env_string("ESCRUTA_DB_URL", "ws://localhost:8000"),
+            db_namespace: env_string("ESCRUTA_DB_NAMESPACE", "main"),
+            db_database: env_string("ESCRUTA_DB_DATABASE", "main"),
             db_user: env_string("ESCRUTA_DB_USER", "root"),
-            db_password: env_string("ESCRUTA_DB_PASSWORD", "1234"),
-            db_pool_size: env_u32("ESCRUTA_DB_POOL_SIZE", 15),
-            kv_host: env_string("ESCRUTA_KV_HOST", "localhost"),
-            kv_port: env_u16("ESCRUTA_KV_PORT").unwrap_or(6379),
-            kv_password: env_string("ESCRUTA_KV_PASSWORD", ""),
+            db_password: env_string("ESCRUTA_DB_PASSWORD", "root"),
+            db_token: env_string("ESCRUTA_DB_TOKEN", ""),
+            db_auth_level: DbAuthLevel::parse(&env_string("ESCRUTA_DB_AUTH_LEVEL", "root")),
             ai_base_url: env_string("ESCRUTA_AI_BASE_URL", ""),
             ai_api_key: env_string("ESCRUTA_AI_API_KEY", ""),
             ai_model: env_string("ESCRUTA_AI_MODEL", ""),
@@ -97,72 +116,60 @@ impl AppConfig {
         }
     }
 
-    /// Converts JDBC (`jdbc:mariadb://...` or `jdbc:mysql://...`) or MySQL/MariaDB URLs
-    /// into a clean `mysql://user:pass@host:port/db` connection URL suitable for SQLx.
-    pub fn mysql_connection_url(&self) -> anyhow::Result<String> {
-        parse_mysql_url(&self.db_url, &self.db_user, &self.db_password)
+    /// Returns a clean SurrealDB 4 endpoint suitable for `surrealdb::engine::any::connect`.
+    /// Accepts SurrealDB Earth endpoints (e.g. `wss://<instance-id>.surrealdb.earth/rpc` or
+    /// `https://<instance-id>.surrealdb.earth`), local WebSocket/HTTP URLs, and embedded
+    /// `mem://` / `memory` / `surrealkv://` paths.
+    pub fn surreal_endpoint(&self) -> anyhow::Result<String> {
+        normalize_surreal_url(&self.db_url)
     }
 
-    pub fn redis_url(&self) -> String {
-        if self.kv_password.is_empty() {
-            format!("redis://{}:{}", self.kv_host, self.kv_port)
-        } else {
-            let encoded = percent_encode_userinfo(&self.kv_password);
-            format!("redis://:{}@{}:{}", encoded, self.kv_host, self.kv_port)
-        }
+    /// Returns `true` when the configured endpoint uses a protocol that supports
+    /// SurrealDB `LIVE SELECT` subscriptions (`ws://`, `wss://`, or embedded engines).
+    pub fn supports_live_queries(&self) -> bool {
+        let lower = self.db_url.trim().to_ascii_lowercase();
+        !lower.starts_with("http://") && !lower.starts_with("https://")
     }
 }
 
-pub fn parse_mysql_url(raw_url: &str, user: &str, password: &str) -> anyhow::Result<String> {
-    let normalized = raw_url
-        .trim()
-        .strip_prefix("jdbc:mariadb://")
-        .or_else(|| raw_url.trim().strip_prefix("jdbc:mysql://"))
-        .or_else(|| raw_url.trim().strip_prefix("mariadb://"))
-        .or_else(|| raw_url.trim().strip_prefix("mysql://"))
-        .map(|rest| format!("mysql://{rest}"))
-        .unwrap_or_else(|| raw_url.trim().to_string());
-
-    let mut parsed = Url::parse(&normalized)?;
-
-    if parsed.username().is_empty() && !user.is_empty() {
-        let _ = parsed.set_username(user);
-    }
-    if parsed.password().is_none() && !password.is_empty() {
-        let _ = parsed.set_password(Some(password));
+pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("ESCRUTA_DB_URL must not be empty");
     }
 
-    // Strip JDBC-only query parameters that SQLx does not recognize.
-    let jdbc_params = [
-        "rewriteBatchedStatements",
-        "cachePrepStmts",
-        "useServerPrepStmts",
-        "useUnicode",
-        "characterEncoding",
-        "serverTimezone",
-        "allowPublicKeyRetrieval",
-    ];
-    let kept: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| !jdbc_params.iter().any(|p| p.eq_ignore_ascii_case(k)))
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
+    if trimmed == "memory"
+        || trimmed.starts_with("memory?")
+        || trimmed.starts_with("mem://")
+        || trimmed.starts_with("surrealkv://")
+    {
+        return Ok(trimmed.to_string());
+    }
 
-    if kept.is_empty() {
-        parsed.set_query(None);
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
     } else {
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in kept {
-            ser.append_pair(&k, &v);
-        }
-        parsed.set_query(Some(&ser.finish()));
+        // Convenience: bare hostnames like `<instance-id>.surrealdb.earth` default to WSS.
+        format!("wss://{trimmed}")
+    };
+
+    let mut parsed = Url::parse(&with_scheme)?;
+    match parsed.scheme() {
+        "ws" | "wss" | "http" | "https" => {}
+        other => anyhow::bail!("Unsupported SurrealDB URL scheme: {other}"),
     }
 
-    Ok(parsed.to_string())
-}
+    // SurrealDB's Rust SDK joins `rpc` and `health` onto the base URL.
+    // Strip any trailing `/rpc` or `/` from Earth Studio endpoints (e.g.
+    // `wss://<id>.surrealdb.earth/rpc`) so the SDK never produces `/rpc/rpc`.
+    let stripped = {
+        let path = parsed.path().trim_end_matches('/');
+        path.strip_suffix("/rpc").unwrap_or(path).to_string()
+    };
+    parsed.set_path(&stripped);
 
-fn percent_encode_userinfo(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    let out = parsed.to_string();
+    Ok(out.trim_end_matches('/').to_string())
 }
 
 fn env_string(key: &str, default: &str) -> String {
@@ -171,13 +178,6 @@ fn env_string(key: &str, default: &str) -> String {
 
 fn env_u16(key: &str) -> Option<u16> {
     env::var(key).ok()?.trim().parse().ok()
-}
-
-fn env_u32(key: &str, default: u32) -> u32 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
@@ -217,19 +217,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_jdbc_mariadb_url_and_strips_jdbc_params() {
-        let url = parse_mysql_url(
-            "jdbc:mariadb://localhost:3306/escruta?rewriteBatchedStatements=true&cachePrepStmts=true&useServerPrepStmts=true",
-            "root",
-            "1234",
-        )
-        .unwrap();
-        assert_eq!(url, "mysql://root:1234@localhost:3306/escruta");
+    fn normalizes_surrealdb_earth_wss_endpoint() {
+        assert_eq!(
+            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc").unwrap(),
+            "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
+        );
+        assert_eq!(
+            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc/").unwrap(),
+            "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
+        );
+        assert_eq!(
+            normalize_surreal_url("06gq7rerilpj12gv0o92kbshsk.surrealdb.earth").unwrap(),
+            "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
+        );
     }
 
     #[test]
-    fn preserves_existing_credentials_in_mysql_url() {
-        let url = parse_mysql_url("mysql://app:secret@db.internal:3306/prod", "root", "1234").unwrap();
-        assert_eq!(url, "mysql://app:secret@db.internal:3306/prod");
+    fn normalizes_http_and_local_endpoints() {
+        assert_eq!(
+            normalize_surreal_url("https://abc.surrealdb.earth/rpc").unwrap(),
+            "https://abc.surrealdb.earth"
+        );
+        assert_eq!(
+            normalize_surreal_url("ws://localhost:8000").unwrap(),
+            "ws://localhost:8000"
+        );
+        assert_eq!(normalize_surreal_url("mem://").unwrap(), "mem://");
+        assert_eq!(normalize_surreal_url("memory").unwrap(), "memory");
     }
 }

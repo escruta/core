@@ -1,7 +1,9 @@
 use crate::auth::{require_notebook_owner, AppJson, AppPath, AuthUser};
+use crate::db::rid;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    SourceGroupCreationDTO, SourceGroupResponseDTO, SourceGroupRow, SourceGroupUpdateDTO,
+    DbSourceGroup, SourceGroupCreationDTO, SourceGroupResponseDTO, SourceGroupRow,
+    SourceGroupUpdateDTO,
 };
 use crate::services::touch_notebook_last_activity;
 use crate::state::AppState;
@@ -29,19 +31,19 @@ async fn get_groups(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<Json<Vec<SourceGroupResponseDTO>>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let rows: Vec<SourceGroupRow> = sqlx::query_as(
-        r#"
-        SELECT id, notebook_id, title, color, created_at, updated_at
-        FROM source_groups
-        WHERE notebook_id = ?
-        ORDER BY created_at DESC
-        "#,
-    )
-    .bind(notebook_id)
-    .fetch_all(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM source_groups WHERE notebook = $notebook ORDER BY created_at DESC")
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let db_rows: Vec<DbSourceGroup> = res.take(0)?;
+    let rows: Vec<SourceGroupRow> = db_rows
+        .into_iter()
+        .map(SourceGroupRow::try_from)
+        .collect::<AppResult<Vec<_>>>()?;
 
     Ok(Json(
         rows.iter().map(SourceGroupResponseDTO::from).collect(),
@@ -54,29 +56,35 @@ async fn create_group(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(dto): AppJson<SourceGroupCreationDTO>,
 ) -> AppResult<(StatusCode, Json<SourceGroupResponseDTO>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     if dto.title.trim().is_empty() {
         return Err(AppError::validation(&[("title", "must not be blank")]));
     }
 
     let id = Uuid::now_v7();
-    let now = Utc::now().naive_utc();
-    sqlx::query(
-        r#"
-        INSERT INTO source_groups (id, notebook_id, title, color, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(id)
-    .bind(notebook_id)
-    .bind(&dto.title)
-    .bind(&dto.color)
-    .bind(now)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    let now = Utc::now();
+    state
+        .db
+        .query(
+            r#"
+            CREATE $id CONTENT {
+                notebook: $notebook,
+                title: $title,
+                color: $color,
+                created_at: $now,
+                updated_at: $now
+            } RETURN NONE
+            "#,
+        )
+        .bind(("id", rid("source_groups", id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .bind(("title", dto.title.clone()))
+        .bind(("color", dto.color.clone()))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
 
     let row = SourceGroupRow {
         id,
@@ -95,33 +103,39 @@ async fn update_group(
     AppPath((notebook_id, group_id)): AppPath<(Uuid, Uuid)>,
     AppJson(dto): AppJson<SourceGroupUpdateDTO>,
 ) -> AppResult<Result<Json<SourceGroupResponseDTO>, StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     if dto.title.trim().is_empty() {
         return Err(AppError::validation(&[("title", "must not be blank")]));
     }
 
-    let existing: Option<SourceGroupRow> = sqlx::query_as(
-        "SELECT id, notebook_id, title, color, created_at, updated_at FROM source_groups WHERE id = ? AND notebook_id = ?",
-    )
-    .bind(group_id)
-    .bind(notebook_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid("source_groups", group_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let existing = res
+        .take::<Option<DbSourceGroup>>(0)?
+        .map(SourceGroupRow::try_from)
+        .transpose()?;
 
     let Some(mut group) = existing else {
         return Ok(Err(StatusCode::NOT_FOUND));
     };
 
-    let now = Utc::now().naive_utc();
-    sqlx::query("UPDATE source_groups SET title = ?, color = ?, updated_at = ? WHERE id = ?")
-        .bind(&dto.title)
-        .bind(&dto.color)
-        .bind(now)
-        .bind(group_id)
-        .execute(&state.pool)
-        .await?;
+    let now = Utc::now();
+    state
+        .db
+        .query("UPDATE $id SET title = $title, color = $color, updated_at = $now RETURN NONE")
+        .bind(("id", rid("source_groups", group_id)))
+        .bind(("title", dto.title.clone()))
+        .bind(("color", dto.color.clone()))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
 
     group.title = dto.title;
     group.color = dto.color;
@@ -134,16 +148,19 @@ async fn delete_group(
     State(state): State<AppState>,
     AppPath((notebook_id, group_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let res = sqlx::query("DELETE FROM source_groups WHERE id = ? AND notebook_id = ?")
-        .bind(group_id)
-        .bind(notebook_id)
-        .execute(&state.pool)
-        .await?;
+    let mut res = state
+        .db
+        .query("DELETE $id WHERE notebook = $notebook RETURN BEFORE")
+        .bind(("id", rid("source_groups", group_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let deleted: Vec<DbSourceGroup> = res.take(0)?;
 
-    if res.rows_affected() > 0 {
-        let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    if !deleted.is_empty() {
+        let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Ok(StatusCode::NOT_FOUND)

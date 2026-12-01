@@ -26,7 +26,7 @@ async fn get_learning_memory(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<Json<LearningMemoryDTO>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     let dto = state.learning_memory.get_memory(notebook_id).await?;
     Ok(Json(dto))
 }
@@ -37,7 +37,7 @@ async fn update_learning_memory(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(req): AppJson<LearningMemoryUpdateDTO>,
 ) -> AppResult<Json<LearningMemoryDTO>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
     let mut errs = Vec::new();
     if let Some(ref goal) = req.learning_goal
@@ -73,7 +73,7 @@ async fn record_signal(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(req): AppJson<LearningSignalRequest>,
 ) -> AppResult<Json<LearningMemoryDTO>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
     let mut errs = Vec::new();
     if req.topic.trim().is_empty() {
@@ -101,7 +101,7 @@ async fn reset_learning_memory(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<Json<LearningMemoryDTO>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     let dto = state.learning_memory.reset_memory(notebook_id).await?;
     Ok(Json(dto))
 }

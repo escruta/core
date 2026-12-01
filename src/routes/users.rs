@@ -1,4 +1,5 @@
 use crate::auth::AuthUser;
+use crate::db::rid;
 use crate::error::{AppError, AppResult};
 use crate::models::BasicUser;
 use crate::state::AppState;
@@ -16,7 +17,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn get_me(auth: AuthUser, State(state): State<AppState>) -> AppResult<Json<BasicUser>> {
-    let user = auth.load_user(&state.pool).await?;
+    let user = auth.load_user(&state.db).await?;
     Ok(Json(BasicUser::from(&user)))
 }
 
@@ -45,25 +46,29 @@ async fn change_name(
     };
 
     // Ensure user exists
-    let _ = auth.load_user(&state.pool).await?;
+    let _ = auth.load_user(&state.db).await?;
 
-    sqlx::query("UPDATE users SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .bind(&new_name)
-        .bind(auth.user_id)
-        .execute(&state.pool)
-        .await?;
+    state
+        .db
+        .query("UPDATE $id SET name = $name, updated_at = time::now() RETURN NONE")
+        .bind(("id", rid("users", auth.user_id)))
+        .bind(("name", new_name))
+        .await?
+        .check()?;
 
     Ok(StatusCode::OK)
 }
 
 async fn delete_account(auth: AuthUser, State(state): State<AppState>) -> AppResult<StatusCode> {
-    let user = auth.load_user(&state.pool).await?;
+    let user = auth.load_user(&state.db).await?;
     state.token_service.delete_all_for_user(user.id).await;
 
-    sqlx::query("DELETE FROM users WHERE id = ?")
-        .bind(user.id)
-        .execute(&state.pool)
-        .await?;
+    state
+        .db
+        .query("DELETE $id RETURN NONE")
+        .bind(("id", rid("users", user.id)))
+        .await?
+        .check()?;
 
     Ok(StatusCode::NO_CONTENT)
 }

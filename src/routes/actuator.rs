@@ -1,4 +1,5 @@
 use crate::auth::AuthUser;
+use crate::db;
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -22,17 +23,7 @@ pub fn protected_router() -> Router<AppState> {
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok();
-    let mut redis_conn = state.redis.clone();
-    let redis_ok = redis::cmd("PING")
-        .query_async::<String>(&mut redis_conn)
-        .await
-        .is_ok();
-
-    if db_ok && redis_ok {
+    if db::health_check(&state.db).await {
         (StatusCode::OK, Json(json!({ "status": "UP" })))
     } else {
         (
@@ -47,11 +38,7 @@ async fn liveness() -> Json<Value> {
 }
 
 async fn readiness(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok();
-    if db_ok {
+    if db::health_check(&state.db).await {
         (StatusCode::OK, Json(json!({ "status": "UP" })))
     } else {
         (

@@ -42,8 +42,8 @@ impl From<&UserRow> for BasicUser {
             id: u.id,
             name: u.name.clone(),
             email: u.email.clone(),
-            created_at: naive_to_utc(u.created_at),
-            updated_at: naive_to_utc(u.updated_at),
+            created_at: u.created_at,
+            updated_at: u.updated_at,
         }
     }
 }
@@ -145,8 +145,8 @@ impl From<&FolderRow> for FolderResponseDTO {
             user_id: f.user_id,
             title: f.title.clone(),
             color: f.color.clone(),
-            created_at: naive_to_utc(f.created_at),
-            updated_at: naive_to_utc(f.updated_at),
+            created_at: f.created_at,
+            updated_at: f.updated_at,
         }
     }
 }
@@ -192,15 +192,15 @@ impl From<&NotebookWithUserRow> for NotebookResponseDTO {
                 id: r.user_id,
                 name: r.user_name.clone(),
                 email: r.user_email.clone(),
-                created_at: naive_to_utc(r.user_created_at),
-                updated_at: naive_to_utc(r.user_updated_at),
+                created_at: r.user_created_at,
+                updated_at: r.user_updated_at,
             },
             icon: r.icon.clone(),
             title: r.title.clone(),
             folder_id: r.folder_id,
-            created_at: naive_to_utc(r.created_at),
-            updated_at: naive_to_utc(r.updated_at),
-            last_activity_at: naive_to_utc(r.last_activity_at),
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            last_activity_at: r.last_activity_at,
         }
     }
 }
@@ -274,8 +274,8 @@ impl From<&NoteRow> for NoteResponseDTO {
             notebook_id: n.notebook_id,
             group_id: n.note_group_id,
             title: n.title.clone(),
-            created_at: naive_to_utc(n.created_at),
-            updated_at: naive_to_utc(n.updated_at),
+            created_at: n.created_at,
+            updated_at: n.updated_at,
         }
     }
 }
@@ -300,8 +300,8 @@ impl From<&NoteRow> for NoteWithContentDTO {
             group_id: n.note_group_id,
             title: n.title.clone(),
             content: n.content.clone(),
-            created_at: naive_to_utc(n.created_at),
-            updated_at: naive_to_utc(n.updated_at),
+            created_at: n.created_at,
+            updated_at: n.updated_at,
         }
     }
 }
@@ -338,8 +338,8 @@ impl From<&NoteGroupRow> for NoteGroupResponseDTO {
             notebook_id: g.notebook_id,
             title: g.title.clone(),
             color: g.color.clone(),
-            created_at: naive_to_utc(g.created_at),
-            updated_at: naive_to_utc(g.updated_at),
+            created_at: g.created_at,
+            updated_at: g.updated_at,
         }
     }
 }
@@ -409,8 +409,8 @@ impl From<&SourceSummaryRow> for SourceResponseDTO {
             link: s.link.clone(),
             status: SourceStatus::from_db_str(&s.status),
             source_type: s.r#type.as_deref().and_then(SourceType::from_db_str),
-            created_at: naive_to_utc(s.created_at),
-            updated_at: naive_to_utc(s.updated_at),
+            created_at: s.created_at,
+            updated_at: s.updated_at,
         }
     }
 }
@@ -427,8 +427,8 @@ impl From<&SourceRow> for SourceResponseDTO {
             link: s.link.clone(),
             status: SourceStatus::from_db_str(&s.status),
             source_type: s.r#type.as_deref().and_then(SourceType::from_db_str),
-            created_at: naive_to_utc(s.created_at),
-            updated_at: naive_to_utc(s.updated_at),
+            created_at: s.created_at,
+            updated_at: s.updated_at,
         }
     }
 }
@@ -466,8 +466,8 @@ impl From<&SourceRow> for SourceWithContentDTO {
             link: s.link.clone(),
             status: SourceStatus::from_db_str(&s.status),
             source_type: s.r#type.as_deref().and_then(SourceType::from_db_str),
-            created_at: naive_to_utc(s.created_at),
-            updated_at: naive_to_utc(s.updated_at),
+            created_at: s.created_at,
+            updated_at: s.updated_at,
         }
     }
 }
@@ -504,8 +504,8 @@ impl From<&SourceGroupRow> for SourceGroupResponseDTO {
             notebook_id: g.notebook_id,
             title: g.title.clone(),
             color: g.color.clone(),
-            created_at: naive_to_utc(g.created_at),
-            updated_at: naive_to_utc(g.updated_at),
+            created_at: g.created_at,
+            updated_at: g.updated_at,
         }
     }
 }
@@ -691,8 +691,8 @@ impl From<&ConversationRow> for ConversationResponse {
             mode: ChatMode::from_db_str(&c.mode),
             status: ConversationStatus::from_db_str(&c.status),
             has_unseen_reply: c.has_unseen_reply,
-            created_at: naive_to_utc(c.created_at),
-            updated_at: naive_to_utc(c.updated_at),
+            created_at: c.created_at,
+            updated_at: c.updated_at,
         }
     }
 }

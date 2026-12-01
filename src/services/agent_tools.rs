@@ -1,6 +1,8 @@
+use crate::db::{rid, take_count, Db};
 use crate::models::{
-    ChatMode, NotebookRow, SourceChunkRow, SourceGroupRow, SourceResponseDTO, SourceRow,
-    SourceStatus, SourceSummaryRow, SourceType,
+    ChatMode, DbNotebook, DbSource, DbSourceChunk, DbSourceGroup, DbSourceSummary, NotebookRow,
+    SourceChunkRow, SourceGroupRow, SourceResponseDTO, SourceRow, SourceStatus, SourceSummaryRow,
+    SourceType,
 };
 use crate::services::agent_trace::AgentTraceRecorder;
 use crate::services::ai::{AiFunctionDefinition, AiToolDefinition};
@@ -10,8 +12,8 @@ use crate::services::notebook_context::NotebookContextService;
 use crate::services::retrieval::{RetrievalService, RetrievedDocument};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use sqlx::{MySql, MySqlPool, QueryBuilder};
 use std::collections::{HashMap, HashSet};
+use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 const SEARCH_TOP_K: usize = 6;
@@ -31,7 +33,7 @@ pub struct NotebookAgentToolset {
     mode: ChatMode,
     memory_enabled: bool,
     selected_source_ids: Vec<Uuid>,
-    pool: MySqlPool,
+    db: Db,
     retrieval: RetrievalService,
     notebook_context: NotebookContextService,
     learning_memory: LearningMemoryService,
@@ -47,7 +49,7 @@ impl NotebookAgentToolset {
         mode: ChatMode,
         memory_enabled: bool,
         selected_source_ids: Vec<Uuid>,
-        pool: MySqlPool,
+        db: Db,
         retrieval: RetrievalService,
         notebook_context: NotebookContextService,
         learning_memory: LearningMemoryService,
@@ -58,7 +60,7 @@ impl NotebookAgentToolset {
             mode,
             memory_enabled,
             selected_source_ids,
-            pool,
+            db,
             retrieval,
             notebook_context,
             learning_memory,
@@ -446,39 +448,73 @@ impl NotebookAgentToolset {
             }
         }
 
-        let chunks_res = if scoped_ids.is_empty() {
-            sqlx::query_as::<_, SourceChunkRow>(
-                r#"
-                SELECT id, source_id, notebook_id, chunk_index, title, link, content
-                FROM source_chunks
-                WHERE notebook_id = ?
-                  AND LOCATE(LOWER(?), LOWER(content)) > 0
-                ORDER BY source_id ASC, chunk_index ASC
-                LIMIT ?
-                "#,
-            )
-            .bind(self.notebook_id)
-            .bind(clean_phrase)
-            .bind(EXACT_SEARCH_TOP_K)
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
-                "SELECT id, source_id, notebook_id, chunk_index, title, link, content FROM source_chunks WHERE notebook_id = ",
-            );
-            qb.push_bind(self.notebook_id);
-            qb.push(" AND source_id IN (");
-            let mut sep = qb.separated(", ");
-            for id in &scoped_ids {
-                sep.push_bind(*id);
-            }
-            qb.push(") AND LOCATE(LOWER(");
-            qb.push_bind(clean_phrase);
-            qb.push("), LOWER(content)) > 0 ORDER BY source_id ASC, chunk_index ASC LIMIT ");
-            qb.push_bind(EXACT_SEARCH_TOP_K);
-            qb.build_query_as::<SourceChunkRow>()
-                .fetch_all(&self.pool)
+        let lower_phrase = clean_phrase.to_lowercase();
+        let chunks_res: Result<Vec<SourceChunkRow>, surrealdb::Error> = if scoped_ids.is_empty() {
+            let mut res = match self
+                .db
+                .query(
+                    r#"
+                    SELECT id, source, notebook, chunk_index, title, link, content
+                    FROM source_chunks
+                    WHERE notebook = $notebook
+                      AND string::contains(string::lowercase(content), $lower_phrase)
+                    ORDER BY source ASC, chunk_index ASC
+                    LIMIT $limit
+                    "#,
+                )
+                .bind(("notebook", rid("notebooks", self.notebook_id)))
+                .bind(("lower_phrase", lower_phrase))
+                .bind(("limit", EXACT_SEARCH_TOP_K))
                 .await
+                .and_then(|r| r.check())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    self.trace_recorder
+                        .fail_step(&step_id, Some("Exact search failed".to_string()));
+                    return format!("Error searching exact match: {e}");
+                }
+            };
+            res.take::<Vec<DbSourceChunk>>(0).map(|rows| {
+                rows.into_iter()
+                    .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                    .collect()
+            })
+        } else {
+            let source_rids: Vec<RecordId> =
+                scoped_ids.iter().map(|id| rid("sources", *id)).collect();
+            let mut res = match self
+                .db
+                .query(
+                    r#"
+                    SELECT id, source, notebook, chunk_index, title, link, content
+                    FROM source_chunks
+                    WHERE notebook = $notebook
+                      AND source IN $sources
+                      AND string::contains(string::lowercase(content), $lower_phrase)
+                    ORDER BY source ASC, chunk_index ASC
+                    LIMIT $limit
+                    "#,
+                )
+                .bind(("notebook", rid("notebooks", self.notebook_id)))
+                .bind(("sources", source_rids))
+                .bind(("lower_phrase", lower_phrase))
+                .bind(("limit", EXACT_SEARCH_TOP_K))
+                .await
+                .and_then(|r| r.check())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    self.trace_recorder
+                        .fail_step(&step_id, Some("Exact search failed".to_string()));
+                    return format!("Error searching exact match: {e}");
+                }
+            };
+            res.take::<Vec<DbSourceChunk>>(0).map(|rows| {
+                rows.into_iter()
+                    .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                    .collect()
+            })
         };
 
         match chunks_res {
@@ -525,30 +561,45 @@ impl NotebookAgentToolset {
         };
 
         let parsed_id = source.id;
-        let total_chunks: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM source_chunks WHERE notebook_id = ? AND source_id = ?",
-        )
-        .bind(self.notebook_id)
-        .bind(parsed_id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0);
+        let total_chunks: i64 = match self
+            .db
+            .query(
+                "SELECT count() FROM source_chunks WHERE notebook = $notebook AND source = $source GROUP ALL",
+            )
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .bind(("source", rid("sources", parsed_id)))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => take_count(&mut res, 0).unwrap_or(0),
+            Err(_) => 0,
+        };
 
-        let opening_chunks: Vec<SourceChunkRow> = sqlx::query_as(
-            r#"
-            SELECT id, source_id, notebook_id, chunk_index, title, link, content
-            FROM source_chunks
-            WHERE notebook_id = ? AND source_id = ?
-            ORDER BY chunk_index ASC
-            LIMIT ?
-            "#,
-        )
-        .bind(self.notebook_id)
-        .bind(parsed_id)
-        .bind(OPENING_CHUNKS_LIMIT)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let opening_chunks: Vec<SourceChunkRow> = match self
+            .db
+            .query(
+                r#"
+                SELECT id, source, notebook, chunk_index, title, link, content
+                FROM source_chunks
+                WHERE notebook = $notebook AND source = $source
+                ORDER BY chunk_index ASC
+                LIMIT $limit
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .bind(("source", rid("sources", parsed_id)))
+            .bind(("limit", OPENING_CHUNKS_LIMIT))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Vec<DbSourceChunk>>(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
 
         let opening_docs: Vec<RetrievedDocument> = opening_chunks
             .into_iter()
@@ -632,30 +683,48 @@ impl NotebookAgentToolset {
         };
 
         let parsed_id = source.id;
-        let total_chunks: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM source_chunks WHERE notebook_id = ? AND source_id = ?",
-        )
-        .bind(self.notebook_id)
-        .bind(parsed_id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0);
+        let total_chunks: i64 = match self
+            .db
+            .query(
+                "SELECT count() FROM source_chunks WHERE notebook = $notebook AND source = $source GROUP ALL",
+            )
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .bind(("source", rid("sources", parsed_id)))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => take_count(&mut res, 0).unwrap_or(0),
+            Err(_) => 0,
+        };
 
-        let chunks: Vec<SourceChunkRow> = sqlx::query_as(
-            r#"
-            SELECT id, source_id, notebook_id, chunk_index, title, link, content
-            FROM source_chunks
-            WHERE notebook_id = ? AND source_id = ? AND chunk_index BETWEEN ? AND ?
-            ORDER BY chunk_index ASC
-            "#,
-        )
-        .bind(self.notebook_id)
-        .bind(parsed_id)
-        .bind(start)
-        .bind(end)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let chunks: Vec<SourceChunkRow> = match self
+            .db
+            .query(
+                r#"
+                SELECT id, source, notebook, chunk_index, title, link, content
+                FROM source_chunks
+                WHERE notebook = $notebook
+                  AND source = $source
+                  AND chunk_index >= $start
+                  AND chunk_index <= $end
+                ORDER BY chunk_index ASC
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .bind(("source", rid("sources", parsed_id)))
+            .bind(("start", start))
+            .bind(("end", end))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Vec<DbSourceChunk>>(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
 
         if chunks.is_empty() {
             let message = if total_chunks == 0 {
@@ -736,19 +805,17 @@ impl NotebookAgentToolset {
             return "Invalid passageId format. Please pass a valid passage UUID from a previous result.".to_string();
         };
 
-        let anchor: Option<SourceChunkRow> = sqlx::query_as(
-            r#"
-            SELECT id, source_id, notebook_id, chunk_index, title, link, content
-            FROM source_chunks
-            WHERE id = ? AND notebook_id = ?
-            "#,
-        )
-        .bind(parsed_chunk_id)
-        .bind(self.notebook_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
+        let anchor: Option<SourceChunkRow> = self
+            .db
+            .query("SELECT * FROM ONLY $id WHERE notebook = $notebook")
+            .bind(("id", rid("source_chunks", parsed_chunk_id)))
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .await
+            .ok()
+            .and_then(|r| r.check().ok())
+            .and_then(|mut r| r.take::<Option<DbSourceChunk>>(0).ok())
+            .flatten()
+            .and_then(|r| SourceChunkRow::try_from(r).ok());
 
         let Some(anchor) = anchor else {
             self.trace_recorder
@@ -768,21 +835,34 @@ impl NotebookAgentToolset {
         let from = (anchor.chunk_index - clamped_window).max(0);
         let to = anchor.chunk_index + clamped_window;
 
-        let chunks: Vec<SourceChunkRow> = sqlx::query_as(
-            r#"
-            SELECT id, source_id, notebook_id, chunk_index, title, link, content
-            FROM source_chunks
-            WHERE notebook_id = ? AND source_id = ? AND chunk_index BETWEEN ? AND ?
-            ORDER BY chunk_index ASC
-            "#,
-        )
-        .bind(self.notebook_id)
-        .bind(anchor.source_id)
-        .bind(from)
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let chunks: Vec<SourceChunkRow> = match self
+            .db
+            .query(
+                r#"
+                SELECT id, source, notebook, chunk_index, title, link, content
+                FROM source_chunks
+                WHERE notebook = $notebook
+                  AND source = $source
+                  AND chunk_index >= $from
+                  AND chunk_index <= $to
+                ORDER BY chunk_index ASC
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .bind(("source", rid("sources", anchor.source_id)))
+            .bind(("from", from))
+            .bind(("to", to))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Vec<DbSourceChunk>>(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| SourceChunkRow::try_from(r).ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
 
         let first_idx = chunks
             .first()
@@ -850,20 +930,27 @@ impl NotebookAgentToolset {
             None
         };
 
-        let all_rows: Vec<SourceSummaryRow> = match sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, source_group_id, icon, title, is_converted_by_ai,
-                   link, status, type, created_at, updated_at
-            FROM sources
-            WHERE notebook_id = ?
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(self.notebook_id)
-        .fetch_all(&self.pool)
-        .await
+        let all_rows: Vec<SourceSummaryRow> = match self
+            .db
+            .query(
+                r#"
+                SELECT id, notebook, source_group, icon, title, is_converted_by_ai,
+                       link, status, source_type, created_at, updated_at
+                FROM sources
+                WHERE notebook = $notebook
+                ORDER BY created_at DESC
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .await
+            .and_then(|r| r.check())
         {
-            Ok(r) => r,
+            Ok(mut res) => res
+                .take::<Vec<DbSourceSummary>>(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| SourceSummaryRow::try_from(r).ok())
+                .collect(),
             Err(e) => {
                 self.trace_recorder
                     .fail_step(&step_id, Some("Failed to list sources".to_string()));
@@ -884,18 +971,21 @@ impl NotebookAgentToolset {
             .filter(|s| allowed.as_ref().is_none_or(|set| set.contains(&s.id)))
             .collect();
 
-        let groups: Vec<SourceGroupRow> = sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, title, color, created_at, updated_at
-            FROM source_groups
-            WHERE notebook_id = ?
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(self.notebook_id)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        let groups: Vec<SourceGroupRow> = match self
+            .db
+            .query("SELECT * FROM source_groups WHERE notebook = $notebook ORDER BY created_at DESC")
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .await
+            .and_then(|r| r.check())
+        {
+            Ok(mut res) => res
+                .take::<Vec<DbSourceGroup>>(0)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| SourceGroupRow::try_from(r).ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
 
         let group_names: HashMap<Uuid, String> = groups
             .iter()
@@ -990,19 +1080,16 @@ impl NotebookAgentToolset {
             clean_text(rationale),
         );
 
-        let notebook: Option<NotebookRow> = sqlx::query_as(
-            r#"
-            SELECT id, user_id, folder_id, icon, title, summary, summary_topics,
-                   version, last_activity_at, created_at, updated_at
-            FROM notebooks
-            WHERE id = ?
-            "#,
-        )
-        .bind(self.notebook_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
+        let notebook: Option<NotebookRow> = self
+            .db
+            .query("SELECT * FROM ONLY $id")
+            .bind(("id", rid("notebooks", self.notebook_id)))
+            .await
+            .ok()
+            .and_then(|r| r.check().ok())
+            .and_then(|mut r| r.take::<Option<DbNotebook>>(0).ok())
+            .flatten()
+            .and_then(|r| NotebookRow::try_from(r).ok());
 
         if let Some(nb) = notebook
             && let Some(summary) = nb.summary.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1182,20 +1269,17 @@ impl NotebookAgentToolset {
         invalid_msg: &str,
     ) -> Result<(SourceRow, String), String> {
         let parsed_id = self.parse_scoped_source_id(step_id, clean_id, invalid_msg)?;
-        let source: Option<SourceRow> = sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, source_group_id, icon, title, content,
-                   is_converted_by_ai, summary, status, type, link, created_at, updated_at
-            FROM sources
-            WHERE id = ? AND notebook_id = ?
-            "#,
-        )
-        .bind(parsed_id)
-        .bind(self.notebook_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
+        let source: Option<SourceRow> = self
+            .db
+            .query("SELECT * FROM ONLY $id WHERE notebook = $notebook")
+            .bind(("id", rid("sources", parsed_id)))
+            .bind(("notebook", rid("notebooks", self.notebook_id)))
+            .await
+            .ok()
+            .and_then(|r| r.check().ok())
+            .and_then(|mut r| r.take::<Option<DbSource>>(0).ok())
+            .flatten()
+            .and_then(|r| SourceRow::try_from(r).ok());
 
         let Some(source) = source else {
             self.trace_recorder

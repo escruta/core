@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Core backend engine for the Escruta research assistant platform"
 
+[features]
+default = []
+embedded = ["surrealdb/kv-mem"]
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["multipart", "macros", "tokio"] }
@@ -13,18 +17,11 @@ tower-http = { version = "0.6", features = [
     "trace",
     "limit",
 ] }
-sqlx = { version = "0.8", features = [
-    "runtime-tokio",
-    "tls-rustls",
-    "mysql",
-    "uuid",
-    "chrono",
-    "migrate",
-] }
-redis = { version = "0.29", features = [
-    "tokio-comp",
-    "connection-manager",
-    "aio",
+surrealdb = { version = "4.0.1", default-features = false, features = [
+    "protocol-ws",
+    "protocol-http",
+    "rustls",
+    "regex-unicode",
 ] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",

@@ -1,9 +1,10 @@
 use crate::auth::{require_notebook_owner, AppJson, AppPath, AuthUser, ClientMeta};
+use crate::db::{record_id_to_uuid, rid, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    is_valid_https_url, JobStartedResponse, SourceCreationDTO, SourceResponseDTO, SourceRow,
-    SourceStatus, SourceSummaryRow, SourceTextCreationDTO, SourceType, SourceUpdateDTO,
-    SourceWithContentDTO, SummaryResponse,
+    is_valid_https_url, DbSource, DbSourceSummary, JobStartedResponse, SourceCreationDTO,
+    SourceResponseDTO, SourceRow, SourceStatus, SourceSummaryRow, SourceTextCreationDTO,
+    SourceType, SourceUpdateDTO, SourceWithContentDTO, SummaryResponse,
 };
 use crate::services::extractor::is_supported_file_type;
 use crate::services::touch_notebook_last_activity;
@@ -16,6 +17,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::LazyLock;
+use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 static YOUTUBE_URL: LazyLock<Regex> = LazyLock::new(|| {
@@ -59,36 +61,46 @@ async fn get_sources(
     AppPath(notebook_id): AppPath<Uuid>,
     Query(query): Query<SourcesQuery>,
 ) -> AppResult<Json<Vec<SourceResponseDTO>>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let rows: Vec<SourceSummaryRow> = if let Some(gid) = query.group_id {
-        sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, source_group_id, icon, title, is_converted_by_ai,
-                   link, status, type, created_at, updated_at
-            FROM sources
-            WHERE notebook_id = ? AND source_group_id = ?
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(notebook_id)
-        .bind(gid)
-        .fetch_all(&state.pool)
-        .await?
+    let mut res = if let Some(gid) = query.group_id {
+        state
+            .db
+            .query(
+                r#"
+                SELECT id, notebook, source_group, icon, title, is_converted_by_ai,
+                       link, status, source_type, created_at, updated_at
+                FROM sources
+                WHERE notebook = $notebook AND source_group = $group
+                ORDER BY created_at DESC
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind(("group", rid("source_groups", gid)))
+            .await?
+            .check()?
     } else {
-        sqlx::query_as(
-            r#"
-            SELECT id, notebook_id, source_group_id, icon, title, is_converted_by_ai,
-                   link, status, type, created_at, updated_at
-            FROM sources
-            WHERE notebook_id = ?
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(notebook_id)
-        .fetch_all(&state.pool)
-        .await?
+        state
+            .db
+            .query(
+                r#"
+                SELECT id, notebook, source_group, icon, title, is_converted_by_ai,
+                       link, status, source_type, created_at, updated_at
+                FROM sources
+                WHERE notebook = $notebook
+                ORDER BY created_at DESC
+                "#,
+            )
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .await?
+            .check()?
     };
+
+    let db_rows: Vec<DbSourceSummary> = res.take(0)?;
+    let rows: Vec<SourceSummaryRow> = db_rows
+        .into_iter()
+        .map(SourceSummaryRow::try_from)
+        .collect::<AppResult<Vec<_>>>()?;
 
     Ok(Json(rows.iter().map(SourceResponseDTO::from).collect()))
 }
@@ -98,20 +110,19 @@ async fn get_source(
     State(state): State<AppState>,
     AppPath((notebook_id, source_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<Result<Json<SourceWithContentDTO>, StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let row: Option<SourceRow> = sqlx::query_as(
-        r#"
-        SELECT id, notebook_id, source_group_id, icon, title, content,
-               is_converted_by_ai, summary, status, type, link, created_at, updated_at
-        FROM sources
-        WHERE id = ? AND notebook_id = ?
-        "#,
-    )
-    .bind(source_id)
-    .bind(notebook_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid("sources", source_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let row = res
+        .take::<Option<DbSource>>(0)?
+        .map(SourceRow::try_from)
+        .transpose()?;
 
     match row {
         Some(s) => Ok(Ok(Json(SourceWithContentDTO::from(&s)))),
@@ -125,7 +136,7 @@ async fn create_source_url(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(dto): AppJson<SourceCreationDTO>,
 ) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
     if dto.link.trim().is_empty() || !is_valid_https_url(&dto.link) {
         return Err(AppError::validation(&[("link", "must be a valid HTTPS URL")]));
@@ -139,30 +150,40 @@ async fn create_source_url(
     }
 
     let source_type = SourceType::Website;
-    let group_id = resolve_source_group(&state.pool, notebook_id, dto.group_id).await?;
+    let group_id = resolve_source_group(&state.db, notebook_id, dto.group_id).await?;
     let id = Uuid::now_v7();
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
-    sqlx::query(
-        r#"
-        INSERT INTO sources (
-            id, notebook_id, source_group_id, icon, title, content,
-            is_converted_by_ai, status, type, link, created_at, updated_at
-        ) VALUES (?, ?, ?, NULL, ?, '', false, 'PENDING', ?, ?, ?, ?)
-        "#,
-    )
-    .bind(id)
-    .bind(notebook_id)
-    .bind(group_id)
-    .bind(&dto.link)
-    .bind(source_type.as_db_str())
-    .bind(&dto.link)
-    .bind(now)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    state
+        .db
+        .query(
+            r#"
+            CREATE $id CONTENT {
+                notebook: $notebook,
+                source_group: $source_group,
+                icon: NONE,
+                title: $title,
+                content: '',
+                is_converted_by_ai: false,
+                status: 'PENDING',
+                source_type: $source_type,
+                link: $link,
+                created_at: $now,
+                updated_at: $now
+            } RETURN NONE
+            "#,
+        )
+        .bind(("id", rid("sources", id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .bind(("source_group", group_id.map(|g| rid("source_groups", g))))
+        .bind(("title", dto.link.clone()))
+        .bind(("source_type", Some(source_type.as_db_str().to_string())))
+        .bind(("link", Some(dto.link.clone())))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict();
 
     state
@@ -194,7 +215,7 @@ async fn upload_source(
     AppPath(notebook_id): AppPath<Uuid>,
     mut multipart: Multipart,
 ) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut file_name: Option<String> = None;
@@ -291,29 +312,42 @@ async fn upload_source(
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to store file: {e}")))?;
 
-    let resolved_group = resolve_source_group(&state.pool, notebook_id, group_id).await?;
+    let resolved_group = resolve_source_group(&state.db, notebook_id, group_id).await?;
     let id = Uuid::now_v7();
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
-    sqlx::query(
-        r#"
-        INSERT INTO sources (
-            id, notebook_id, source_group_id, icon, title, content,
-            is_converted_by_ai, status, type, link, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, '', false, 'PENDING', 'FILE', NULL, ?, ?)
-        "#,
-    )
-    .bind(id)
-    .bind(notebook_id)
-    .bind(resolved_group)
-    .bind(&icon)
-    .bind(&clean_title)
-    .bind(now)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    state
+        .db
+        .query(
+            r#"
+            CREATE $id CONTENT {
+                notebook: $notebook,
+                source_group: $source_group,
+                icon: $icon,
+                title: $title,
+                content: '',
+                is_converted_by_ai: false,
+                status: 'PENDING',
+                source_type: 'FILE',
+                link: NONE,
+                created_at: $now,
+                updated_at: $now
+            } RETURN NONE
+            "#,
+        )
+        .bind(("id", rid("sources", id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .bind((
+            "source_group",
+            resolved_group.map(|g| rid("source_groups", g)),
+        ))
+        .bind(("icon", icon.clone()))
+        .bind(("title", clean_title.clone()))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict();
 
     state
@@ -350,7 +384,7 @@ async fn create_source_text(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(dto): AppJson<SourceTextCreationDTO>,
 ) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
     let mut errs = Vec::new();
     if dto.title.trim().is_empty() {
@@ -363,30 +397,43 @@ async fn create_source_text(
         return Err(AppError::validation(&errs));
     }
 
-    let resolved_group = resolve_source_group(&state.pool, notebook_id, dto.group_id).await?;
+    let resolved_group = resolve_source_group(&state.db, notebook_id, dto.group_id).await?;
     let id = Uuid::now_v7();
-    let now = Utc::now().naive_utc();
+    let now = Utc::now();
 
-    sqlx::query(
-        r#"
-        INSERT INTO sources (
-            id, notebook_id, source_group_id, icon, title, content,
-            is_converted_by_ai, status, type, link, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, false, 'PENDING', 'TEXT', NULL, ?, ?)
-        "#,
-    )
-    .bind(id)
-    .bind(notebook_id)
-    .bind(resolved_group)
-    .bind(&dto.icon)
-    .bind(&dto.title)
-    .bind(&dto.content)
-    .bind(now)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    state
+        .db
+        .query(
+            r#"
+            CREATE $id CONTENT {
+                notebook: $notebook,
+                source_group: $source_group,
+                icon: $icon,
+                title: $title,
+                content: $content,
+                is_converted_by_ai: false,
+                status: 'PENDING',
+                source_type: 'TEXT',
+                link: NONE,
+                created_at: $now,
+                updated_at: $now
+            } RETURN NONE
+            "#,
+        )
+        .bind(("id", rid("sources", id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .bind((
+            "source_group",
+            resolved_group.map(|g| rid("source_groups", g)),
+        ))
+        .bind(("icon", dto.icon.clone()))
+        .bind(("title", dto.title.clone()))
+        .bind(("content", dto.content.clone()))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict();
 
     state
@@ -418,23 +465,22 @@ async fn update_source(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(dto): AppJson<SourceUpdateDTO>,
 ) -> AppResult<Json<SourceResponseDTO>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
     let source_id = Uuid::parse_str(&dto.id)
         .map_err(|_| AppError::validation(&[("id", "must be a valid UUID")]))?;
 
-    let existing: Option<SourceRow> = sqlx::query_as(
-        r#"
-        SELECT id, notebook_id, source_group_id, icon, title, content,
-               is_converted_by_ai, summary, status, type, link, created_at, updated_at
-        FROM sources
-        WHERE id = ? AND notebook_id = ?
-        "#,
-    )
-    .bind(source_id)
-    .bind(notebook_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid("sources", source_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let existing = res
+        .take::<Option<DbSource>>(0)?
+        .map(SourceRow::try_from)
+        .transpose()?;
 
     let Some(mut source) = existing else {
         return Err(AppError::Forbidden(Some(
@@ -451,26 +497,34 @@ async fn update_source(
     if dto.remove_group == Some(true) {
         source.source_group_id = None;
     } else if let Some(gid) = dto.group_id {
-        source.source_group_id = resolve_source_group(&state.pool, notebook_id, Some(gid)).await?;
+        source.source_group_id = resolve_source_group(&state.db, notebook_id, Some(gid)).await?;
     }
 
-    let now = Utc::now().naive_utc();
-    sqlx::query(
-        r#"
-        UPDATE sources
-        SET icon = ?, title = ?, source_group_id = ?, updated_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(&source.icon)
-    .bind(&source.title)
-    .bind(source.source_group_id)
-    .bind(now)
-    .bind(source_id)
-    .execute(&state.pool)
-    .await?;
+    let now = Utc::now();
+    state
+        .db
+        .query(
+            r#"
+            UPDATE $id
+            SET icon = $icon,
+                title = $title,
+                source_group = $source_group,
+                updated_at = $now
+            RETURN NONE
+            "#,
+        )
+        .bind(("id", rid("sources", source_id)))
+        .bind(("icon", source.icon.clone()))
+        .bind(("title", source.title.clone()))
+        .bind((
+            "source_group",
+            source.source_group_id.map(|g| rid("source_groups", g)),
+        ))
+        .bind(("now", now))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     source.updated_at = Some(now);
     Ok(Json(SourceResponseDTO::from(&source)))
 }
@@ -480,20 +534,26 @@ async fn delete_source(
     State(state): State<AppState>,
     AppPath((notebook_id, source_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<Json<SourceResponseDTO>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let existing: Option<SourceSummaryRow> = sqlx::query_as(
-        r#"
-        SELECT id, notebook_id, source_group_id, icon, title, is_converted_by_ai,
-               link, status, type, created_at, updated_at
-        FROM sources
-        WHERE id = ? AND notebook_id = ?
-        "#,
-    )
-    .bind(source_id)
-    .bind(notebook_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query(
+            r#"
+            SELECT id, notebook, source_group, icon, title, is_converted_by_ai,
+                   link, status, source_type, created_at, updated_at
+            FROM ONLY $id
+            WHERE notebook = $notebook
+            "#,
+        )
+        .bind(("id", rid("sources", source_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let existing = res
+        .take::<Option<DbSourceSummary>>(0)?
+        .map(SourceSummaryRow::try_from)
+        .transpose()?;
 
     let Some(source) = existing else {
         return Err(AppError::Forbidden(Some(
@@ -501,12 +561,14 @@ async fn delete_source(
         )));
     };
 
-    sqlx::query("DELETE FROM sources WHERE id = ?")
-        .bind(source_id)
-        .execute(&state.pool)
-        .await?;
+    state
+        .db
+        .query("DELETE $id RETURN NONE")
+        .bind(("id", rid("sources", source_id)))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict();
 
     Ok(Json(SourceResponseDTO::from(&source)))
@@ -518,31 +580,35 @@ async fn generate_source_summary(
     State(state): State<AppState>,
     AppPath((notebook_id, source_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<(StatusCode, Json<JobStartedResponse>)> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     state
         .rate_limit
         .check_chat_request(Some(auth.user_id), &client.ip_address)
         .await?;
 
-    let exists: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM sources WHERE id = ? AND notebook_id = ?")
-            .bind(source_id)
-            .bind(notebook_id)
-            .fetch_one(&state.pool)
-            .await?;
+    let mut check_res = state
+        .db
+        .query("SELECT VALUE id FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid("sources", source_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let found: Option<RecordId> = check_res.take(0)?;
 
-    if exists.0 == 0 {
+    if found.is_none() {
         return Err(AppError::NotFound(Some(format!(
             "Source not found with id: {source_id}"
         ))));
     }
 
-    sqlx::query("UPDATE sources SET summary = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .bind(source_id)
-        .execute(&state.pool)
-        .await?;
+    state
+        .db
+        .query("UPDATE $id SET summary = NONE, updated_at = time::now() RETURN NONE")
+        .bind(("id", rid("sources", source_id)))
+        .await?
+        .check()?;
 
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     let job_id = state
         .source_jobs
         .start_source_summary_job(source_id, notebook_id)
@@ -562,17 +628,19 @@ async fn get_source_summary(
     State(state): State<AppState>,
     AppPath((notebook_id, source_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<Json<SummaryResponse>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let summary: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT summary FROM sources WHERE id = ? AND notebook_id = ?")
-            .bind(source_id)
-            .bind(notebook_id)
-            .fetch_optional(&state.pool)
-            .await?;
+    let mut res = state
+        .db
+        .query("SELECT VALUE summary FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid("sources", source_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let summary: Option<String> = res.take(0)?;
 
     Ok(Json(SummaryResponse {
-        summary: summary.and_then(|(s,)| s).unwrap_or_default(),
+        summary: summary.unwrap_or_default(),
     }))
 }
 
@@ -581,37 +649,45 @@ async fn delete_source_summary(
     State(state): State<AppState>,
     AppPath((notebook_id, source_id)): AppPath<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let res = sqlx::query(
-        "UPDATE sources SET summary = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND notebook_id = ?",
-    )
-    .bind(source_id)
-    .bind(notebook_id)
-    .execute(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query(
+            "UPDATE $id SET summary = NONE, updated_at = time::now() WHERE notebook = $notebook RETURN VALUE id",
+        )
+        .bind(("id", rid("sources", source_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let updated: Vec<RecordId> = res.take(0)?;
 
-    if res.rows_affected() == 0 {
+    if updated.is_empty() {
         Ok(StatusCode::NOT_FOUND)
     } else {
-        let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+        let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
         Ok(StatusCode::NO_CONTENT)
     }
 }
 
 async fn resolve_source_group(
-    pool: &sqlx::MySqlPool,
+    db: &Db,
     notebook_id: Uuid,
     group_id: Option<Uuid>,
 ) -> AppResult<Option<Uuid>> {
     let Some(gid) = group_id else {
         return Ok(None);
     };
-    let found: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM source_groups WHERE id = ? AND notebook_id = ?")
-            .bind(gid)
-            .bind(notebook_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(found.map(|(id,)| id))
+    let mut res = db
+        .query("SELECT VALUE id FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid("source_groups", gid)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let found: Option<RecordId> = res.take(0)?;
+    found
+        .as_ref()
+        .map(record_id_to_uuid)
+        .transpose()
+        .map_err(Into::into)
 }

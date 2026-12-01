@@ -1,10 +1,11 @@
 use crate::auth::{require_notebook_owner, AppJson, AppPath, AuthUser, ClientMeta};
+use crate::db::{record_id_to_uuid, rid, rid_str, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    naive_to_utc, AgentStep, ChatMode, ChatReplyMessage, ChatRequest, CitedSource,
-    ConversationRow, ConversationStatus, EditMessageRequest, ExampleQuestions, JobStartedResponse,
-    NotebookRow, NotebookSummaryDTO, RegenerateMessageRequest, SourceResponseDTO, SourceStatus,
-    SourceSummaryRow,
+    AgentStep, ChatMode, ChatReplyMessage, ChatRequest, CitedSource, ConversationRow,
+    ConversationStatus, DbConversation, DbNotebook, DbSourceSummary, EditMessageRequest,
+    ExampleQuestions, JobStartedResponse, NotebookRow, NotebookSummaryDTO,
+    RegenerateMessageRequest, SourceResponseDTO, SourceStatus, SourceSummaryRow,
 };
 use crate::services::agent_tools::NotebookAgentToolset;
 use crate::services::agent_trace::AgentTraceRecorder;
@@ -25,6 +26,7 @@ use regex::Regex;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
+use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 const MAX_MANIFEST_SOURCES: usize = 40;
@@ -134,26 +136,31 @@ async fn generate_summary(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<Result<(StatusCode, Json<JobStartedResponse>), StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     state
         .rate_limit
         .check_chat_request(Some(auth.user_id), &client.ip_address)
         .await?;
 
-    let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ?")
-        .bind(notebook_id)
-        .fetch_one(&state.pool)
-        .await?;
-    if exists.0 == 0 {
+    let mut check_res = state
+        .db
+        .query("SELECT VALUE id FROM ONLY $id")
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let found: Option<RecordId> = check_res.take(0)?;
+    if found.is_none() {
         return Ok(Err(StatusCode::NOT_FOUND));
     }
 
-    sqlx::query(
-        "UPDATE notebooks SET summary = NULL, summary_topics = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-    )
-    .bind(notebook_id)
-    .execute(&state.pool)
-    .await?;
+    state
+        .db
+        .query(
+            "UPDATE $id SET summary = NONE, summary_topics = NONE, updated_at = time::now() RETURN NONE",
+        )
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
 
     let job_id = state
         .source_jobs
@@ -174,19 +181,18 @@ async fn get_summary(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<Result<Json<NotebookSummaryDTO>, StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let nb: Option<NotebookRow> = sqlx::query_as(
-        r#"
-        SELECT id, user_id, folder_id, icon, title, summary, summary_topics,
-               version, last_activity_at, created_at, updated_at
-        FROM notebooks
-        WHERE id = ?
-        "#,
-    )
-    .bind(notebook_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut res = state
+        .db
+        .query("SELECT * FROM ONLY $id")
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let nb = res
+        .take::<Option<DbNotebook>>(0)?
+        .map(NotebookRow::try_from)
+        .transpose()?;
 
     let Some(nb) = nb else {
         return Ok(Err(StatusCode::NOT_FOUND));
@@ -215,22 +221,20 @@ async fn delete_summary(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<StatusCode> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ?")
-        .bind(notebook_id)
-        .fetch_one(&state.pool)
-        .await?;
-    if exists.0 == 0 {
+    let mut res = state
+        .db
+        .query(
+            "UPDATE $id SET summary = NONE, summary_topics = NONE, updated_at = time::now() RETURN VALUE id",
+        )
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let updated: Vec<RecordId> = res.take(0)?;
+    if updated.is_empty() {
         return Ok(StatusCode::NOT_FOUND);
     }
-
-    sqlx::query(
-        "UPDATE notebooks SET summary = NULL, summary_topics = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-    )
-    .bind(notebook_id)
-    .execute(&state.pool)
-    .await?;
     state.notebook_context.evict();
 
     Ok(StatusCode::NO_CONTENT)
@@ -242,7 +246,7 @@ async fn get_example_questions(
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
 ) -> AppResult<Json<ExampleQuestions>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     state
         .rate_limit
         .check_chat_request(Some(auth.user_id), &client.ip_address)
@@ -262,25 +266,28 @@ async fn chat_sync(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(req): AppJson<ChatRequest>,
 ) -> AppResult<Result<Json<ChatReplyMessage>, StatusCode>> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     validate_chat_fields(&req.user_input, &req.response_detail, &req.custom_instructions)?;
     state
         .rate_limit
         .check_chat_request(Some(auth.user_id), &client.ip_address)
         .await?;
 
-    let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ?")
-        .bind(notebook_id)
-        .fetch_one(&state.pool)
-        .await?;
-    if exists.0 == 0 {
+    let mut check_res = state
+        .db
+        .query("SELECT VALUE id FROM ONLY $id")
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let found: Option<RecordId> = check_res.take(0)?;
+    if found.is_none() {
         return Ok(Err(StatusCode::NOT_FOUND));
     }
 
     let mode = req.mode.unwrap_or(ChatMode::Normal);
     let (conversation_id, is_new, title) = match req.conversation_id.as_deref() {
         Some(cid) => {
-            let conv = find_conversation(&state.pool, cid, notebook_id)
+            let conv = find_conversation(&state.db, cid, notebook_id)
                 .await?
                 .ok_or_else(|| AppError::status(StatusCode::NOT_FOUND, "Conversation not found"))?;
             (conv.id, false, conv.title)
@@ -299,7 +306,7 @@ async fn chat_sync(
     };
 
     let selected_ids = req.selected_source_ids.clone().unwrap_or_default();
-    let scoped_sources = resolve_scoped_sources(&state.pool, notebook_id, &selected_ids).await?;
+    let scoped_sources = resolve_scoped_sources(&state.db, notebook_id, &selected_ids).await?;
     let trace_recorder = AgentTraceRecorder::new(None, None);
     let memory_enabled = state.learning_memory.is_enabled(notebook_id).await;
     let toolset = NotebookAgentToolset::new(
@@ -307,7 +314,7 @@ async fn chat_sync(
         mode,
         memory_enabled,
         selected_ids.clone(),
-        state.pool.clone(),
+        state.db.clone(),
         state.retrieval.clone(),
         state.notebook_context.clone(),
         state.learning_memory.clone(),
@@ -381,7 +388,7 @@ async fn chat_sync(
     trace_recorder.complete();
 
     upsert_conversation(
-        &state.pool,
+        &state.db,
         &conversation_id,
         notebook_id,
         &title,
@@ -391,7 +398,7 @@ async fn chat_sync(
         is_new,
     )
     .await?;
-    let _ = touch_notebook_last_activity(&state.pool, notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
 
     let cited_sources = to_cited_sources(&toolset.get_collected_documents());
     let thinking_steps = trace_recorder.get_steps_snapshot();
@@ -430,25 +437,29 @@ async fn chat_stream(
     AppPath(notebook_id): AppPath<Uuid>,
     AppJson(req): AppJson<ChatRequest>,
 ) -> AppResult<SseStreamResponse> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     validate_chat_fields(&req.user_input, &req.response_detail, &req.custom_instructions)?;
     state
         .rate_limit
         .check_chat_request(Some(auth.user_id), &client.ip_address)
         .await?;
 
-    let owner_id: Option<(Uuid,)> = sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
-        .bind(notebook_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    let Some((owner_id,)) = owner_id else {
+    let mut owner_res = state
+        .db
+        .query("SELECT VALUE user FROM ONLY $id")
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let owner_rid: Option<RecordId> = owner_res.take(0)?;
+    let Some(owner_rid) = owner_rid else {
         return Err(AppError::status(StatusCode::NOT_FOUND, "Notebook not found"));
     };
+    let owner_id = record_id_to_uuid(&owner_rid)?;
 
     let mode = req.mode.unwrap_or(ChatMode::Normal);
     let (conversation_id, is_new, title) = match req.conversation_id.as_deref() {
         Some(cid) => {
-            let conv = find_conversation(&state.pool, cid, notebook_id)
+            let conv = find_conversation(&state.db, cid, notebook_id)
                 .await?
                 .ok_or_else(|| AppError::status(StatusCode::NOT_FOUND, "Conversation not found"))?;
             (conv.id, false, conv.title)
@@ -493,7 +504,7 @@ async fn edit_message_stream(
     AppPath((notebook_id, conversation_id, message_id)): AppPath<(Uuid, String, i64)>,
     AppJson(req): AppJson<EditMessageRequest>,
 ) -> AppResult<SseStreamResponse> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     validate_chat_fields(&req.user_input, &req.response_detail, &req.custom_instructions)?;
     state
         .rate_limit
@@ -540,7 +551,7 @@ async fn regenerate_message_stream(
     AppPath((notebook_id, conversation_id, message_id)): AppPath<(Uuid, String, i64)>,
     body: Bytes,
 ) -> AppResult<SseStreamResponse> {
-    require_notebook_owner(&state.pool, notebook_id, auth.user_id).await?;
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
     state
         .rate_limit
         .check_chat_request(Some(auth.user_id), &client.ip_address)
@@ -627,7 +638,7 @@ async fn execute_stream_chat(
     params: StreamChatParams,
 ) -> AppResult<SseStreamResponse> {
     let conv_row = upsert_conversation(
-        &state.pool,
+        &state.db,
         &params.conversation_id,
         params.notebook_id,
         &params.title,
@@ -637,7 +648,7 @@ async fn execute_stream_chat(
         params.is_new_conversation,
     )
     .await?;
-    let _ = touch_notebook_last_activity(&state.pool, params.notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, params.notebook_id).await;
     publish_conversation_updated(&state, params.owner_id, params.notebook_id, &conv_row);
 
     let (sink, response) = SseSender::channel();
@@ -667,7 +678,7 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
 
     let selected_ids = params.selected_source_ids.clone().unwrap_or_default();
     let scoped_sources =
-        match resolve_scoped_sources(&state.pool, params.notebook_id, &selected_ids).await {
+        match resolve_scoped_sources(&state.db, params.notebook_id, &selected_ids).await {
             Ok(s) => s,
             Err(e) => {
                 handle_stream_error(&state, &params, &sink, true, &e.to_string()).await;
@@ -681,7 +692,7 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
         params.mode,
         memory_enabled,
         selected_ids.clone(),
-        state.pool.clone(),
+        state.db.clone(),
         state.retrieval.clone(),
         state.notebook_context.clone(),
         state.learning_memory.clone(),
@@ -863,7 +874,7 @@ async fn finalize_stream(
 ) {
     let result: AppResult<()> = async {
         let Some(mut conv) =
-            find_conversation(&state.pool, &params.conversation_id, params.notebook_id).await?
+            find_conversation(&state.db, &params.conversation_id, params.notebook_id).await?
         else {
             return Ok(());
         };
@@ -875,7 +886,7 @@ async fn finalize_stream(
         };
         let has_unseen = sink.is_closed();
         conv = upsert_conversation(
-            &state.pool,
+            &state.db,
             &params.conversation_id,
             params.notebook_id,
             &title,
@@ -885,7 +896,7 @@ async fn finalize_stream(
             false,
         )
         .await?;
-        let _ = touch_notebook_last_activity(&state.pool, params.notebook_id).await;
+        let _ = touch_notebook_last_activity(&state.db, params.notebook_id).await;
 
         let cited_sources = to_cited_sources(retrieved_docs);
         let saved_turn = if let Some(existing_uid) = params.existing_user_message_id {
@@ -932,7 +943,7 @@ async fn finalize_stream(
         );
         if !sent_done && !conv.has_unseen_reply {
             conv = upsert_conversation(
-                &state.pool,
+                &state.db,
                 &params.conversation_id,
                 params.notebook_id,
                 &conv.title,
@@ -968,7 +979,7 @@ async fn handle_stream_error(
     error_message: &str,
 ) {
     if let Ok(Some(conv)) =
-        find_conversation(&state.pool, &params.conversation_id, params.notebook_id).await
+        find_conversation(&state.db, &params.conversation_id, params.notebook_id).await
     {
         if persist_user_message && params.existing_user_message_id.is_none()
             && let Ok(saved_user) = state
@@ -993,7 +1004,7 @@ async fn handle_stream_error(
             }
 
         if let Ok(updated) = upsert_conversation(
-            &state.pool,
+            &state.db,
             &params.conversation_id,
             params.notebook_id,
             &conv.title,
@@ -1004,7 +1015,7 @@ async fn handle_stream_error(
         )
         .await
         {
-            let _ = touch_notebook_last_activity(&state.pool, params.notebook_id).await;
+            let _ = touch_notebook_last_activity(&state.db, params.notebook_id).await;
             publish_conversation_updated(state, params.owner_id, params.notebook_id, &updated);
         }
     }
@@ -1026,7 +1037,7 @@ async fn handle_stream_cancelled(
     thinking_duration_ms: i64,
 ) {
     let conv_opt =
-        find_conversation(&state.pool, &params.conversation_id, params.notebook_id)
+        find_conversation(&state.db, &params.conversation_id, params.notebook_id)
             .await
             .ok()
             .flatten();
@@ -1036,7 +1047,7 @@ async fn handle_stream_cancelled(
         .unwrap_or_else(|| params.title.clone());
 
     let updated = upsert_conversation(
-        &state.pool,
+        &state.db,
         &params.conversation_id,
         params.notebook_id,
         &title,
@@ -1046,7 +1057,7 @@ async fn handle_stream_cancelled(
         false,
     )
     .await;
-    let _ = touch_notebook_last_activity(&state.pool, params.notebook_id).await;
+    let _ = touch_notebook_last_activity(&state.db, params.notebook_id).await;
 
     let has_assistant_content = !assistant_content.trim().is_empty();
     let cited = to_cited_sources(retrieved_docs);
@@ -1220,22 +1231,28 @@ fn build_preference_suffix(
 }
 
 async fn resolve_scoped_sources(
-    pool: &sqlx::MySqlPool,
+    db: &Db,
     notebook_id: Uuid,
     selected_source_ids: &[Uuid],
 ) -> AppResult<Vec<SourceResponseDTO>> {
-    let rows: Vec<SourceSummaryRow> = sqlx::query_as(
-        r#"
-        SELECT id, notebook_id, source_group_id, icon, title, is_converted_by_ai,
-               link, status, type, created_at, updated_at
-        FROM sources
-        WHERE notebook_id = ?
-        ORDER BY created_at DESC
-        "#,
-    )
-    .bind(notebook_id)
-    .fetch_all(pool)
-    .await?;
+    let mut res = db
+        .query(
+            r#"
+            SELECT id, notebook, source_group, icon, title, is_converted_by_ai,
+                   link, status, source_type, created_at, updated_at
+            FROM sources
+            WHERE notebook = $notebook
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let db_rows: Vec<DbSourceSummary> = res.take(0)?;
+    let rows: Vec<SourceSummaryRow> = db_rows
+        .into_iter()
+        .map(SourceSummaryRow::try_from)
+        .collect::<AppResult<Vec<_>>>()?;
 
     let selected: Option<HashSet<Uuid>> = if selected_source_ids.is_empty() {
         None
@@ -1257,15 +1274,19 @@ async fn load_message_stream_context(
     conversation_id: &str,
     message_id: i64,
 ) -> AppResult<(Uuid, ConversationRow, crate::models::ChatMessageRow)> {
-    let owner_id: Option<(Uuid,)> = sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
-        .bind(notebook_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    let Some((owner_id,)) = owner_id else {
+    let mut owner_res = state
+        .db
+        .query("SELECT VALUE user FROM ONLY $id")
+        .bind(("id", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let owner_rid: Option<RecordId> = owner_res.take(0)?;
+    let Some(owner_rid) = owner_rid else {
         return Err(AppError::status(StatusCode::NOT_FOUND, "Notebook not found"));
     };
+    let owner_id = record_id_to_uuid(&owner_rid)?;
 
-    let conv = find_conversation(&state.pool, conversation_id, notebook_id)
+    let conv = find_conversation(&state.db, conversation_id, notebook_id)
         .await?
         .ok_or_else(|| AppError::status(StatusCode::NOT_FOUND, "Conversation not found"))?;
 
@@ -1290,27 +1311,23 @@ fn resolve_message_selected_sources(
 }
 
 async fn find_conversation(
-    pool: &sqlx::MySqlPool,
+    db: &Db,
     conversation_id: &str,
     notebook_id: Uuid,
 ) -> AppResult<Option<ConversationRow>> {
-    let row = sqlx::query_as::<_, ConversationRow>(
-        r#"
-        SELECT id, notebook_id, title, mode, status, has_unseen_reply, version, created_at, updated_at
-        FROM conversations
-        WHERE id = ? AND notebook_id = ?
-        "#,
-    )
-    .bind(conversation_id)
-    .bind(notebook_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let mut res = db
+        .query("SELECT * FROM ONLY $id WHERE notebook = $notebook")
+        .bind(("id", rid_str("conversations", conversation_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .await?
+        .check()?;
+    let row: Option<DbConversation> = res.take(0)?;
+    row.map(ConversationRow::try_from).transpose()
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn upsert_conversation(
-    pool: &sqlx::MySqlPool,
+    db: &Db,
     conversation_id: &str,
     notebook_id: Uuid,
     title: &str,
@@ -1319,47 +1336,59 @@ async fn upsert_conversation(
     has_unseen_reply: bool,
     is_new: bool,
 ) -> AppResult<ConversationRow> {
-    let now = Utc::now().naive_utc();
-    if is_new {
-        sqlx::query(
+    let now = Utc::now();
+    let mut res = if is_new {
+        db.query(
             r#"
-            INSERT INTO conversations (
-                id, notebook_id, title, mode, status, has_unseen_reply, version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+            CREATE ONLY $id CONTENT {
+                notebook: $notebook,
+                title: $title,
+                mode: $mode,
+                status: $status,
+                has_unseen_reply: $has_unseen_reply,
+                version: 0,
+                created_at: $now,
+                updated_at: $now
+            } RETURN AFTER
             "#,
         )
-        .bind(conversation_id)
-        .bind(notebook_id)
-        .bind(title)
-        .bind(mode.as_db_str())
-        .bind(status.as_db_str())
-        .bind(has_unseen_reply)
-        .bind(now)
-        .bind(now)
-        .execute(pool)
-        .await?;
-    } else {
-        sqlx::query(
-            r#"
-            UPDATE conversations
-            SET title = ?, mode = ?, status = ?, has_unseen_reply = ?,
-                updated_at = ?, version = version + 1
-            WHERE id = ? AND notebook_id = ?
-            "#,
-        )
-        .bind(title)
-        .bind(mode.as_db_str())
-        .bind(status.as_db_str())
-        .bind(has_unseen_reply)
-        .bind(now)
-        .bind(conversation_id)
-        .bind(notebook_id)
-        .execute(pool)
-        .await?;
-    }
-
-    find_conversation(pool, conversation_id, notebook_id)
+        .bind(("id", rid_str("conversations", conversation_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .bind(("title", title.to_string()))
+        .bind(("mode", mode.as_db_str().to_string()))
+        .bind(("status", status.as_db_str().to_string()))
+        .bind(("has_unseen_reply", has_unseen_reply))
+        .bind(("now", now))
         .await?
+        .check()?
+    } else {
+        db.query(
+            r#"
+            UPDATE ONLY $id
+            SET title = $title,
+                mode = $mode,
+                status = $status,
+                has_unseen_reply = $has_unseen_reply,
+                updated_at = $now,
+                version = version + 1
+            WHERE notebook = $notebook
+            RETURN AFTER
+            "#,
+        )
+        .bind(("id", rid_str("conversations", conversation_id)))
+        .bind(("notebook", rid("notebooks", notebook_id)))
+        .bind(("title", title.to_string()))
+        .bind(("mode", mode.as_db_str().to_string()))
+        .bind(("status", status.as_db_str().to_string()))
+        .bind(("has_unseen_reply", has_unseen_reply))
+        .bind(("now", now))
+        .await?
+        .check()?
+    };
+
+    res.take::<Option<DbConversation>>(0)?
+        .map(ConversationRow::try_from)
+        .transpose()?
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to load conversation")))
 }
 
@@ -1379,8 +1408,8 @@ fn publish_conversation_updated(
             "mode": conv.mode,
             "status": conv.status,
             "hasUnseenReply": conv.has_unseen_reply,
-            "createdAt": naive_to_utc(conv.created_at).map(|t| t.to_rfc3339()),
-            "updatedAt": naive_to_utc(conv.updated_at).map(|t| t.to_rfc3339()),
+            "createdAt": conv.created_at.map(|t| t.to_rfc3339()),
+            "updatedAt": conv.updated_at.map(|t| t.to_rfc3339()),
         }),
     );
 }

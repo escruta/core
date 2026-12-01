@@ -1,15 +1,16 @@
+use crate::db::{record_id_to_uuid, rid, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    naive_to_utc, LearningMemoryDTO, LearningMemoryRow, LearningMemoryUpdateDTO,
+    DbLearningMemory, LearningMemoryDTO, LearningMemoryRow, LearningMemoryUpdateDTO,
     LearningSignalRequest, PracticeStats, ProficiencyLevel, SignalOutcome, SignalSource,
 };
 use crate::services::sse_notifications::SseNotificationService;
 use axum::http::StatusCode;
 use chrono::Utc;
 use regex::Regex;
-use sqlx::MySqlPool;
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 pub const MAX_CONCEPTS_PER_LIST: usize = 25;
@@ -54,13 +55,13 @@ impl PromptMemorySnapshot {
 
 #[derive(Clone)]
 pub struct LearningMemoryService {
-    pool: MySqlPool,
+    db: Db,
     sse: SseNotificationService,
 }
 
 impl LearningMemoryService {
-    pub fn new(pool: MySqlPool, sse: SseNotificationService) -> Self {
-        Self { pool, sse }
+    pub fn new(db: Db, sse: SseNotificationService) -> Self {
+        Self { db, sse }
     }
 
     pub async fn get_memory(&self, notebook_id: Uuid) -> AppResult<LearningMemoryDTO> {
@@ -234,12 +235,7 @@ impl LearningMemoryService {
         let mut memory = match existing {
             Some(r) => r,
             None => {
-                let exists: (i64,) =
-                    sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ?")
-                        .bind(notebook_id)
-                        .fetch_one(&self.pool)
-                        .await?;
-                if exists.0 == 0 {
+                if !self.notebook_exists(notebook_id).await? {
                     return Ok(());
                 }
                 self.get_or_create_row(notebook_id).await?
@@ -254,11 +250,7 @@ impl LearningMemoryService {
     }
 
     pub async fn reset_memory(&self, notebook_id: Uuid) -> AppResult<LearningMemoryDTO> {
-        let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ?")
-            .bind(notebook_id)
-            .fetch_one(&self.pool)
-            .await?;
-        if exists.0 == 0 {
+        if !self.notebook_exists(notebook_id).await? {
             return Err(AppError::status(StatusCode::NOT_FOUND, "Notebook not found"));
         }
 
@@ -268,10 +260,11 @@ impl LearningMemoryService {
             .map(|r| r.enabled)
             .unwrap_or(true);
 
-        sqlx::query("DELETE FROM notebook_learning_memories WHERE notebook_id = ?")
-            .bind(notebook_id)
-            .execute(&self.pool)
-            .await?;
+        self.db
+            .query("DELETE $id RETURN NONE")
+            .bind(("id", rid("notebook_learning_memories", notebook_id)))
+            .await?
+            .check()?;
 
         let mut empty = LearningMemoryDTO {
             notebook_id,
@@ -533,37 +526,37 @@ impl LearningMemoryService {
         })
     }
 
+    async fn notebook_exists(&self, notebook_id: Uuid) -> AppResult<bool> {
+        let mut res = self
+            .db
+            .query("SELECT VALUE id FROM ONLY $id")
+            .bind(("id", rid("notebooks", notebook_id)))
+            .await?
+            .check()?;
+        let found: Option<RecordId> = res.take(0)?;
+        Ok(found.is_some())
+    }
+
     async fn find_row(&self, notebook_id: Uuid) -> AppResult<Option<LearningMemoryRow>> {
-        let row: Option<LearningMemoryRow> = sqlx::query_as(
-            r#"
-            SELECT notebook_id, enabled, proficiency_level, learning_goal,
-                   mastered_concepts, struggling_concepts, study_notes,
-                   flashcards_reviewed, flashcards_known,
-                   quiz_questions_answered, quiz_questions_correct,
-                   learning_turns_count, version, created_at, updated_at
-            FROM notebook_learning_memories
-            WHERE notebook_id = ?
-            "#,
-        )
-        .bind(notebook_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        let mut res = self
+            .db
+            .query("SELECT * FROM ONLY $id")
+            .bind(("id", rid("notebook_learning_memories", notebook_id)))
+            .await?
+            .check()?;
+        let row: Option<DbLearningMemory> = res.take(0)?;
+        row.map(LearningMemoryRow::try_from).transpose()
     }
 
     async fn get_or_create_row(&self, notebook_id: Uuid) -> AppResult<LearningMemoryRow> {
         if let Some(row) = self.find_row(notebook_id).await? {
             return Ok(row);
         }
-        let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notebooks WHERE id = ?")
-            .bind(notebook_id)
-            .fetch_one(&self.pool)
-            .await?;
-        if exists.0 == 0 {
+        if !self.notebook_exists(notebook_id).await? {
             return Err(AppError::status(StatusCode::NOT_FOUND, "Notebook not found"));
         }
 
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         Ok(LearningMemoryRow {
             notebook_id,
             enabled: true,
@@ -584,65 +577,70 @@ impl LearningMemoryService {
     }
 
     async fn save_row(&self, row: &LearningMemoryRow) -> AppResult<LearningMemoryRow> {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
         let created_at = row.created_at.unwrap_or(now);
 
-        sqlx::query(
-            r#"
-            INSERT INTO notebook_learning_memories (
-                notebook_id, enabled, proficiency_level, learning_goal,
-                mastered_concepts, struggling_concepts, study_notes,
-                flashcards_reviewed, flashcards_known,
-                quiz_questions_answered, quiz_questions_correct,
-                learning_turns_count, version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-            ON DUPLICATE KEY UPDATE
-                enabled = VALUES(enabled),
-                proficiency_level = VALUES(proficiency_level),
-                learning_goal = VALUES(learning_goal),
-                mastered_concepts = VALUES(mastered_concepts),
-                struggling_concepts = VALUES(struggling_concepts),
-                study_notes = VALUES(study_notes),
-                flashcards_reviewed = VALUES(flashcards_reviewed),
-                flashcards_known = VALUES(flashcards_known),
-                quiz_questions_answered = VALUES(quiz_questions_answered),
-                quiz_questions_correct = VALUES(quiz_questions_correct),
-                learning_turns_count = VALUES(learning_turns_count),
-                version = version + 1,
-                updated_at = VALUES(updated_at)
-            "#,
-        )
-        .bind(row.notebook_id)
-        .bind(row.enabled)
-        .bind(&row.proficiency_level)
-        .bind(&row.learning_goal)
-        .bind(&row.mastered_concepts)
-        .bind(&row.struggling_concepts)
-        .bind(&row.study_notes)
-        .bind(row.flashcards_reviewed)
-        .bind(row.flashcards_known)
-        .bind(row.quiz_questions_answered)
-        .bind(row.quiz_questions_correct)
-        .bind(row.learning_turns_count)
-        .bind(created_at)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        self.find_row(row.notebook_id)
+        let mut res = self
+            .db
+            .query(
+                r#"
+                UPSERT ONLY $id SET
+                    notebook = $notebook,
+                    enabled = $enabled,
+                    proficiency_level = $proficiency_level,
+                    learning_goal = $learning_goal,
+                    mastered_concepts = $mastered_concepts,
+                    struggling_concepts = $struggling_concepts,
+                    study_notes = $study_notes,
+                    flashcards_reviewed = $flashcards_reviewed,
+                    flashcards_known = $flashcards_known,
+                    quiz_questions_answered = $quiz_questions_answered,
+                    quiz_questions_correct = $quiz_questions_correct,
+                    learning_turns_count = $learning_turns_count,
+                    version = (version ?? -1) + 1,
+                    created_at = created_at ?? $created_at,
+                    updated_at = $updated_at
+                RETURN AFTER
+                "#,
+            )
+            .bind(("id", rid("notebook_learning_memories", row.notebook_id)))
+            .bind(("notebook", rid("notebooks", row.notebook_id)))
+            .bind(("enabled", row.enabled))
+            .bind(("proficiency_level", row.proficiency_level.clone()))
+            .bind(("learning_goal", row.learning_goal.clone()))
+            .bind(("mastered_concepts", row.mastered_concepts.clone()))
+            .bind(("struggling_concepts", row.struggling_concepts.clone()))
+            .bind(("study_notes", row.study_notes.clone()))
+            .bind(("flashcards_reviewed", row.flashcards_reviewed))
+            .bind(("flashcards_known", row.flashcards_known))
+            .bind(("quiz_questions_answered", row.quiz_questions_answered))
+            .bind(("quiz_questions_correct", row.quiz_questions_correct))
+            .bind(("learning_turns_count", row.learning_turns_count))
+            .bind(("created_at", created_at))
+            .bind(("updated_at", now))
             .await?
+            .check()?;
+
+        let saved: Option<DbLearningMemory> = res.take(0)?;
+        saved
+            .map(LearningMemoryRow::try_from)
+            .transpose()?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to reload learning memory")))
     }
 
     async fn publish_event(&self, notebook_id: Uuid, dto: &LearningMemoryDTO) {
-        let owner_id: Option<(Uuid,)> =
-            sqlx::query_as("SELECT user_id FROM notebooks WHERE id = ?")
-                .bind(notebook_id)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
-        if let Some((owner_id,)) = owner_id {
+        let owner_rid: Option<RecordId> = self
+            .db
+            .query("SELECT VALUE user FROM ONLY $id")
+            .bind(("id", rid("notebooks", notebook_id)))
+            .await
+            .ok()
+            .and_then(|r| r.check().ok())
+            .and_then(|mut r| r.take::<Option<RecordId>>(0).ok())
+            .flatten();
+        if let Some(owner_rid) = owner_rid
+            && let Ok(owner_id) = record_id_to_uuid(&owner_rid)
+        {
             self.sse.publish(owner_id, "learningMemory.updated", dto);
         }
     }
@@ -664,7 +662,7 @@ fn row_to_dto(memory: &LearningMemoryRow) -> LearningMemoryDTO {
             quiz_questions_correct: memory.quiz_questions_correct,
             learning_turns_count: memory.learning_turns_count,
         },
-        updated_at: naive_to_utc(memory.updated_at),
+        updated_at: memory.updated_at,
     }
 }
 

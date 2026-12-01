@@ -1,18 +1,19 @@
+use crate::db::{rid, Db};
+use crate::models::DbSseEvent;
 use crate::sse::{SseSender, SseStreamResponse};
+use chrono::Utc;
 use futures::StreamExt;
 use parking_lot::RwLock;
-use redis::aio::ConnectionManager;
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use surrealdb::types::Action;
+use surrealdb::Notification;
 use tokio::sync::watch;
 use uuid::Uuid;
-
-pub const REDIS_SSE_CHANNEL: &str = "escruta:sse";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,25 +27,29 @@ type EmitterMap = HashMap<Uuid, Vec<(u64, SseSender)>>;
 
 #[derive(Clone)]
 pub struct SseNotificationService {
-    redis: ConnectionManager,
+    db: Db,
+    node_id: String,
+    live_enabled: bool,
     emitters: Arc<RwLock<EmitterMap>>,
     next_id: Arc<AtomicU64>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
 impl SseNotificationService {
-    pub fn new(redis: ConnectionManager) -> Self {
+    pub fn new(db: Db, live_enabled: bool) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
-            redis,
+            db,
+            node_id: Uuid::new_v4().to_string(),
+            live_enabled,
             emitters: Arc::new(RwLock::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             shutdown_tx: Arc::new(shutdown_tx),
         }
     }
 
-    /// Closes every active SSE notification stream so graceful HTTP shutdown
-    /// completes immediately instead of waiting on long-lived EventSource connections.
+    /// Closes every active SSE notification stream and stops the SurrealDB live listener
+    /// so graceful HTTP shutdown completes immediately.
     pub fn close_all(&self) {
         let _ = self.shutdown_tx.send(true);
         self.emitters.write().clear();
@@ -84,6 +89,13 @@ impl SseNotificationService {
         let Ok(data_value) = serde_json::to_value(data) else {
             return;
         };
+        // Deliver immediately to emitters connected to this backend instance.
+        self.publish_local(user_id, event_name, &data_value);
+
+        if !self.live_enabled {
+            return;
+        }
+
         let msg = SseMessage {
             user_id,
             event_name: event_name.to_string(),
@@ -91,19 +103,41 @@ impl SseNotificationService {
         };
         let service = self.clone();
         tokio::spawn(async move {
-            service.publish_async(msg).await;
+            service.publish_remote(msg).await;
         });
     }
 
-    pub async fn publish_async(&self, msg: SseMessage) {
-        let Ok(payload) = serde_json::to_string(&msg) else {
+    async fn publish_remote(&self, msg: SseMessage) {
+        let Ok(payload) = serde_json::to_string(&msg.data) else {
             return;
         };
-        let mut conn = self.redis.clone();
-        let res: Result<i64, redis::RedisError> = conn.publish(REDIS_SSE_CHANNEL, &payload).await;
-        if let Err(e) = res {
-            tracing::warn!("Redis SSE fan-out failed, publishing locally: {}", e);
-            self.publish_local(msg.user_id, &msg.event_name, &msg.data);
+        let event_id = Uuid::now_v7();
+        let now = Utc::now();
+
+        let res = self
+            .db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    user_id: $user_id,
+                    event_name: $event_name,
+                    payload: $payload,
+                    origin_node: $origin_node,
+                    created_at: $created_at
+                } RETURN NONE;
+                DELETE FROM sse_events WHERE created_at < time::now() - 5m RETURN NONE;
+                "#,
+            )
+            .bind(("id", rid("sse_events", event_id)))
+            .bind(("user_id", msg.user_id.to_string()))
+            .bind(("event_name", msg.event_name))
+            .bind(("payload", payload))
+            .bind(("origin_node", self.node_id.clone()))
+            .bind(("created_at", now))
+            .await;
+
+        if let Err(e) = res.and_then(|r| r.check()) {
+            tracing::warn!("SurrealDB SSE fan-out publish failed: {}", e);
         }
     }
 
@@ -155,50 +189,107 @@ impl SseNotificationService {
     /// Spawns the periodic SSE heartbeat task (`:ping\n\n`).
     pub fn spawn_heartbeat_task(&self, interval_ms: u64) {
         let service = self.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(interval_ms.max(1000)));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
-                service.heartbeat_all();
+                tokio::select! {
+                    _ = interval.tick() => {
+                        service.heartbeat_all();
+                    }
+                    _ = shutdown_rx.changed() => {
+                        break;
+                    }
+                }
             }
         });
     }
 
-    /// Spawns a resilient Redis Pub/Sub listener on `escruta:sse` that fans out
-    /// events to locally connected SSE emitters.
-    pub fn spawn_redis_listener(&self, redis_url: String) {
+    /// Spawns a resilient SurrealDB 4 `LIVE SELECT` listener on `sse_events` that fans out
+    /// cross-instance events to locally connected SSE emitters.
+    ///
+    /// Filtering with `WHERE origin_node != $origin` avoids echoing self-published events
+    /// back over the wire (keeping SurrealDB Earth live-update usage minimal on single-node
+    /// deployments while supporting seamless horizontal scaling across multiple instances).
+    pub fn spawn_live_listener(&self) {
+        if !self.live_enabled {
+            tracing::info!(
+                "SurrealDB endpoint does not support LIVE queries; SSE fan-out is local-only"
+            );
+            return;
+        }
+
         let service = self.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
             loop {
-                match run_pubsub_loop(&redis_url, &service).await {
-                    Ok(()) => {
-                        tracing::warn!("Redis SSE Pub/Sub stream ended; reconnecting...");
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                match run_live_loop(&service, &mut shutdown_rx).await {
+                    Ok(true) => break, // clean shutdown
+                    Ok(false) => {
+                        tracing::warn!("SurrealDB LIVE SSE stream ended; reconnecting...");
                     }
                     Err(e) => {
-                        tracing::warn!("Redis SSE Pub/Sub listener error ({}); retrying in 2s", e);
+                        let msg = e.to_string();
+                        if msg.contains("does not support live queries") {
+                            tracing::info!("SurrealDB LIVE queries unavailable on this connection; staying local-only");
+                            break;
+                        }
+                        tracing::warn!(
+                            "SurrealDB LIVE SSE listener error ({}); retrying in 2s",
+                            msg
+                        );
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
             }
         });
     }
 }
 
-async fn run_pubsub_loop(
-    redis_url: &str,
+async fn run_live_loop(
     service: &SseNotificationService,
-) -> anyhow::Result<()> {
-    let client = redis::Client::open(redis_url)?;
-    let mut pubsub = client.get_async_pubsub().await?;
-    pubsub.subscribe(REDIS_SSE_CHANNEL).await?;
-    let mut stream = pubsub.on_message();
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> anyhow::Result<bool> {
+    let mut response = service
+        .db
+        .query("LIVE SELECT * FROM sse_events WHERE origin_node != $origin")
+        .bind(("origin", service.node_id.clone()))
+        .await?
+        .check()?;
 
-    while let Some(msg) = stream.next().await {
-        if let Ok(payload) = msg.get_payload::<String>()
-            && let Ok(sse_msg) = serde_json::from_str::<SseMessage>(&payload) {
-                service.publish_local(sse_msg.user_id, &sse_msg.event_name, &sse_msg.data);
+    let mut stream = response.stream::<Notification<DbSseEvent>>(0usize)?;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                return Ok(true);
             }
+            maybe_item = stream.next() => {
+                let Some(item) = maybe_item else {
+                    return Ok(false);
+                };
+                match item {
+                    Ok(notification) => {
+                        if notification.action == Action::Create
+                            && notification.data.origin_node != service.node_id
+                            && let Ok(user_id) = Uuid::parse_str(&notification.data.user_id)
+                            && let Ok(data) = serde_json::from_str::<Value>(&notification.data.payload)
+                        {
+                            service.publish_local(user_id, &notification.data.event_name, &data);
+                        }
+                    }
+                    Err(err) => {
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
     }
-    Ok(())
 }

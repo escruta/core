@@ -1,7 +1,7 @@
-use crate::error::AppResult;
-use crate::models::{AgentStep, ChatMessageRow, CitedSource};
+use crate::db::{rid_i64, rid_str, Db};
+use crate::error::{AppError, AppResult};
+use crate::models::{AgentStep, ChatMessageRow, CitedSource, DbChatMessage};
 use chrono::Utc;
-use sqlx::MySqlPool;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -23,12 +23,12 @@ pub struct ActiveMessageNode {
 
 #[derive(Clone)]
 pub struct ChatMessageService {
-    pool: MySqlPool,
+    db: Db,
 }
 
 impl ChatMessageService {
-    pub fn new(pool: MySqlPool) -> Self {
-        Self { pool }
+    pub fn new(db: Db) -> Self {
+        Self { db }
     }
 
     pub async fn save_user_message(
@@ -38,47 +38,54 @@ impl ChatMessageService {
         user_content: &str,
         selected_source_ids: Option<&[Uuid]>,
     ) -> AppResult<ChatMessageRow> {
-        let mut tx = self.pool.begin().await?;
-        deactivate_siblings_tx(&mut tx, conversation_id, parent_id).await?;
-
         let selected_json = selected_source_ids.map(|ids| {
             let strs: Vec<String> = ids.iter().map(Uuid::to_string).collect();
             serde_json::to_string(&strs).unwrap_or_default()
         });
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
+        let conv_rid = rid_str("conversations", conversation_id);
 
-        let res = sqlx::query(
+        let deactivate_clause = if parent_id.is_some() {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id = $parent_id AND is_active = true RETURN NONE;"
+        } else {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id IS NONE AND is_active = true RETURN NONE;"
+        };
+
+        let sql = format!(
             r#"
-            INSERT INTO messages (
-                conversation_id, parent_id, is_active, role, content,
-                selected_source_ids, created_at
-            ) VALUES (?, ?, true, 'USER', ?, ?, ?)
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(parent_id)
-        .bind(user_content)
-        .bind(&selected_json)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+            BEGIN TRANSACTION;
+            {deactivate_clause}
+            LET $next_id = sequence::nextval('messages_seq');
+            LET $created = (CREATE ONLY type::record('messages', $next_id) CONTENT {{
+                conversation: $conv,
+                parent_id: $parent_id,
+                is_active: true,
+                role: 'USER',
+                content: $content,
+                selected_source_ids: $selected_source_ids,
+                created_at: $created_at
+            }});
+            COMMIT TRANSACTION;
+            RETURN $created;
+            "#
+        );
 
-        let id = res.last_insert_id() as i64;
-        tx.commit().await?;
+        let mut res = self
+            .db
+            .query(sql)
+            .bind(("conv", conv_rid))
+            .bind(("parent_id", parent_id))
+            .bind(("content", user_content.to_string()))
+            .bind(("selected_source_ids", selected_json))
+            .bind(("created_at", now))
+            .await?
+            .check()?;
 
-        Ok(ChatMessageRow {
-            id,
-            conversation_id: conversation_id.to_string(),
-            parent_id,
-            is_active: true,
-            role: "USER".to_string(),
-            content: user_content.to_string(),
-            selected_source_ids: selected_json,
-            cited_sources: None,
-            thinking_steps: None,
-            thinking_duration_ms: None,
-            created_at: now,
-        })
+        let last_idx = res.num_statements().saturating_sub(1);
+        let created: Option<DbChatMessage> = res.take(last_idx)?;
+        let db_msg = created
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to create user message")))?;
+        ChatMessageRow::try_from(db_msg)
     }
 
     pub async fn save_assistant_message(
@@ -90,9 +97,6 @@ impl ChatMessageService {
         thinking_steps: &[AgentStep],
         thinking_duration_ms: i64,
     ) -> AppResult<ChatMessageRow> {
-        let mut tx = self.pool.begin().await?;
-        deactivate_siblings_tx(&mut tx, conversation_id, parent_id).await?;
-
         let truncated = truncate_for_storage(cited_sources);
         let cited_json = serde_json::to_string(&truncated).ok();
         let steps_json = if thinking_steps.is_empty() {
@@ -100,42 +104,55 @@ impl ChatMessageService {
         } else {
             serde_json::to_string(thinking_steps).ok()
         };
-        let now = Utc::now().naive_utc();
+        let now = Utc::now();
+        let conv_rid = rid_str("conversations", conversation_id);
 
-        let res = sqlx::query(
+        let deactivate_clause = if parent_id.is_some() {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id = $parent_id AND is_active = true RETURN NONE;"
+        } else {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id IS NONE AND is_active = true RETURN NONE;"
+        };
+
+        let sql = format!(
             r#"
-            INSERT INTO messages (
-                conversation_id, parent_id, is_active, role, content,
-                cited_sources, thinking_steps, thinking_duration_ms, created_at
-            ) VALUES (?, ?, true, 'ASSISTANT', ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(parent_id)
-        .bind(assistant_content)
-        .bind(&cited_json)
-        .bind(&steps_json)
-        .bind(thinking_duration_ms)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+            BEGIN TRANSACTION;
+            {deactivate_clause}
+            LET $next_id = sequence::nextval('messages_seq');
+            LET $created = (CREATE ONLY type::record('messages', $next_id) CONTENT {{
+                conversation: $conv,
+                parent_id: $parent_id,
+                is_active: true,
+                role: 'ASSISTANT',
+                content: $content,
+                cited_sources: $cited_sources,
+                thinking_steps: $thinking_steps,
+                thinking_duration_ms: $thinking_duration_ms,
+                created_at: $created_at
+            }});
+            COMMIT TRANSACTION;
+            RETURN $created;
+            "#
+        );
 
-        let id = res.last_insert_id() as i64;
-        tx.commit().await?;
+        let mut res = self
+            .db
+            .query(sql)
+            .bind(("conv", conv_rid))
+            .bind(("parent_id", parent_id))
+            .bind(("content", assistant_content.to_string()))
+            .bind(("cited_sources", cited_json))
+            .bind(("thinking_steps", steps_json))
+            .bind(("thinking_duration_ms", Some(thinking_duration_ms)))
+            .bind(("created_at", now))
+            .await?
+            .check()?;
 
-        Ok(ChatMessageRow {
-            id,
-            conversation_id: conversation_id.to_string(),
-            parent_id,
-            is_active: true,
-            role: "ASSISTANT".to_string(),
-            content: assistant_content.to_string(),
-            selected_source_ids: None,
-            cited_sources: cited_json,
-            thinking_steps: steps_json,
-            thinking_duration_ms: Some(thinking_duration_ms),
-            created_at: now,
-        })
+        let last_idx = res.num_statements().saturating_sub(1);
+        let created: Option<DbChatMessage> = res.take(last_idx)?;
+        let db_msg = created.ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!("Failed to create assistant message"))
+        })?;
+        ChatMessageRow::try_from(db_msg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -190,9 +207,7 @@ impl ChatMessageService {
             .get_message(conversation_id, user_message_id)
             .await?
             .ok_or_else(|| {
-                crate::error::AppError::Internal(anyhow::anyhow!(
-                    "User message not found: {user_message_id}"
-                ))
+                AppError::Internal(anyhow::anyhow!("User message not found: {user_message_id}"))
             })?;
 
         let assistant_msg = self
@@ -226,20 +241,15 @@ impl ChatMessageService {
         conversation_id: &str,
         message_id: i64,
     ) -> AppResult<Option<ChatMessageRow>> {
-        let row = sqlx::query_as::<_, ChatMessageRow>(
-            r#"
-            SELECT id, conversation_id, parent_id, is_active, role, content,
-                   selected_source_ids, cited_sources, thinking_steps,
-                   thinking_duration_ms, created_at
-            FROM messages
-            WHERE id = ? AND conversation_id = ?
-            "#,
-        )
-        .bind(message_id)
-        .bind(conversation_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
+        let mut res = self
+            .db
+            .query("SELECT * FROM ONLY $id WHERE conversation = $conv")
+            .bind(("id", rid_i64("messages", message_id)))
+            .bind(("conv", rid_str("conversations", conversation_id)))
+            .await?
+            .check()?;
+        let row: Option<DbChatMessage> = res.take(0)?;
+        row.map(ChatMessageRow::try_from).transpose()
     }
 
     pub async fn get_parent_user_message(
@@ -249,25 +259,31 @@ impl ChatMessageService {
     ) -> AppResult<Option<ChatMessageRow>> {
         if let Some(pid) = assistant_message.parent_id
             && let Some(parent) = self.get_message(conversation_id, pid).await?
-                && parent.role == "USER" {
-                    return Ok(Some(parent));
-                }
-        let fallback = sqlx::query_as::<_, ChatMessageRow>(
-            r#"
-            SELECT id, conversation_id, parent_id, is_active, role, content,
-                   selected_source_ids, cited_sources, thinking_steps,
-                   thinking_duration_ms, created_at
-            FROM messages
-            WHERE conversation_id = ? AND role = 'USER' AND id < ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(assistant_message.id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(fallback)
+            && parent.role == "USER"
+        {
+            return Ok(Some(parent));
+        }
+
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT * FROM messages
+                WHERE conversation = $conv AND role = 'USER' AND id < $before_id
+                ORDER BY id DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(("conv", rid_str("conversations", conversation_id)))
+            .bind(("before_id", rid_i64("messages", assistant_message.id)))
+            .await?
+            .check()?;
+
+        let rows: Vec<DbChatMessage> = res.take(0)?;
+        rows.into_iter()
+            .next()
+            .map(ChatMessageRow::try_from)
+            .transpose()
     }
 
     pub async fn get_active_branch(&self, conversation_id: &str) -> AppResult<Vec<ActiveMessageNode>> {
@@ -374,66 +390,55 @@ impl ChatMessageService {
             return Ok(None);
         };
 
-        let mut tx = self.pool.begin().await?;
-        deactivate_siblings_tx(&mut tx, conversation_id, target.parent_id).await?;
-        sqlx::query("UPDATE messages SET is_active = true WHERE id = ? AND conversation_id = ?")
-            .bind(message_id)
-            .bind(conversation_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        let deactivate_clause = if target.parent_id.is_some() {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id = $parent_id AND is_active = true RETURN NONE;"
+        } else {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id IS NONE AND is_active = true RETURN NONE;"
+        };
 
-        self.get_message(conversation_id, message_id).await
+        let sql = format!(
+            r#"
+            BEGIN TRANSACTION;
+            {deactivate_clause}
+            LET $updated = (UPDATE ONLY $id SET is_active = true WHERE conversation = $conv RETURN AFTER);
+            COMMIT TRANSACTION;
+            RETURN $updated;
+            "#
+        );
+
+        let mut res = self
+            .db
+            .query(sql)
+            .bind(("conv", rid_str("conversations", conversation_id)))
+            .bind(("parent_id", target.parent_id))
+            .bind(("id", rid_i64("messages", message_id)))
+            .await?
+            .check()?;
+
+        let last_idx = res.num_statements().saturating_sub(1);
+        let updated: Option<DbChatMessage> = res.take(last_idx)?;
+        updated.map(ChatMessageRow::try_from).transpose()
     }
 
     pub async fn delete_by_conversation_id(&self, conversation_id: &str) -> AppResult<()> {
-        sqlx::query("DELETE FROM messages WHERE conversation_id = ?")
-            .bind(conversation_id)
-            .execute(&self.pool)
-            .await?;
+        self.db
+            .query("DELETE FROM messages WHERE conversation = $conv RETURN NONE")
+            .bind(("conv", rid_str("conversations", conversation_id)))
+            .await?
+            .check()?;
         Ok(())
     }
 
     async fn find_all_ordered(&self, conversation_id: &str) -> AppResult<Vec<ChatMessageRow>> {
-        let rows = sqlx::query_as::<_, ChatMessageRow>(
-            r#"
-            SELECT id, conversation_id, parent_id, is_active, role, content,
-                   selected_source_ids, cited_sources, thinking_steps,
-                   thinking_duration_ms, created_at
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY id ASC
-            "#,
-        )
-        .bind(conversation_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
+        let mut res = self
+            .db
+            .query("SELECT * FROM messages WHERE conversation = $conv ORDER BY id ASC")
+            .bind(("conv", rid_str("conversations", conversation_id)))
+            .await?
+            .check()?;
+        let rows: Vec<DbChatMessage> = res.take(0)?;
+        rows.into_iter().map(ChatMessageRow::try_from).collect()
     }
-}
-
-async fn deactivate_siblings_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    conversation_id: &str,
-    parent_id: Option<i64>,
-) -> Result<(), sqlx::Error> {
-    if let Some(pid) = parent_id {
-        sqlx::query(
-            "UPDATE messages SET is_active = false WHERE conversation_id = ? AND parent_id = ? AND is_active = true",
-        )
-        .bind(conversation_id)
-        .bind(pid)
-        .execute(&mut **tx)
-        .await?;
-    } else {
-        sqlx::query(
-            "UPDATE messages SET is_active = false WHERE conversation_id = ? AND parent_id IS NULL AND is_active = true",
-        )
-        .bind(conversation_id)
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
 }
 
 fn truncate_for_storage(cited_sources: &[CitedSource]) -> Vec<CitedSource> {
