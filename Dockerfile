@@ -9,7 +9,7 @@ RUN mkdir -p src && \
     cargo build --release --locked && \
     rm -rf src
 
-# Build the actual binary
+# Build the stateless serverless binary
 COPY migrations/ migrations/
 COPY src/ src/
 RUN touch src/lib.rs src/main.rs && \
@@ -25,6 +25,9 @@ RUN apt-get update && \
 
 COPY --from=builder /app/target/release/escruta-core /application/escruta-core
 RUN chown -R appuser:appuser /application
+
+ENV ESCRUTA_PORT=8080
+ENV ESCRUTA_LOG_FORMAT=json
 
 USER appuser
 EXPOSE 8080

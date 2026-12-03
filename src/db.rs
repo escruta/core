@@ -12,11 +12,18 @@ use uuid::Uuid;
 
 pub type Db = Arc<Surreal<Any>>;
 
-const MIGRATIONS: &[(&str, &str, &str)] = &[(
-    "0001_initial_schema",
-    "Initial SurrealDB 4 schema",
-    include_str!("../migrations/0001_initial_schema.surql"),
-)];
+const MIGRATIONS: &[(&str, &str, &str)] = &[
+    (
+        "0001_initial_schema",
+        "Initial SurrealDB 4 schema",
+        include_str!("../migrations/0001_initial_schema.surql"),
+    ),
+    (
+        "0002_serverless_paradigm",
+        "Serverless R2 storage key, DB-backed example questions, and Durable Objects realtime",
+        include_str!("../migrations/0002_serverless_paradigm.surql"),
+    ),
+];
 
 #[derive(Debug, SurrealValue)]
 struct MigrationRecord {
@@ -123,7 +130,7 @@ async fn connect_once(
 }
 
 fn is_retryable_error(err: &anyhow::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
+    let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("503")
         || msg.contains("507")
         || msg.contains("temporarily")

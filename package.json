@@ -1,0 +1,22 @@
+{
+  "name": "escruta-core-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "types": "cf workers types",
+    "lint": "oxlint --fix",
+    "format": "oxfmt",
+    "typecheck": "tsc --noEmit",
+    "check": "pnpm types && pnpm lint && pnpm format && pnpm typecheck"
+  },
+  "devDependencies": {
+    "cf": "^1.0.0-rc.7",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "typescript": "^6.0.3",
+    "wrangler": "^4.156.2"
+  }
+}

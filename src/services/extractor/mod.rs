@@ -50,7 +50,7 @@ const TEXT_MIME_TYPES: &[&str] = &["text/plain", "text/markdown", "text/x-markdo
 
 #[async_trait]
 pub trait ContentExtractor: Send + Sync {
-    async fn extract_file(&self, file_path: &Path, filename: &str) -> AppResult<ExtractorResponse>;
+    async fn extract_bytes(&self, bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse>;
     async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse>;
 }
 
@@ -81,13 +81,7 @@ impl NativeContentExtractor {
 
 #[async_trait]
 impl ContentExtractor for NativeContentExtractor {
-    async fn extract_file(&self, file_path: &Path, filename: &str) -> AppResult<ExtractorResponse> {
-        let bytes = tokio::fs::read(file_path).await.map_err(|e| {
-            AppError::Internal(anyhow::anyhow!(
-                "Failed to read uploaded file {}: {e}",
-                file_path.display()
-            ))
-        })?;
+    async fn extract_bytes(&self, bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse> {
         let filename_owned = filename.to_string();
 
         let (title, content) = tokio::task::spawn_blocking(move || {
@@ -344,26 +338,19 @@ mod tests {
 
     #[tokio::test]
     async fn extracts_files_end_to_end_via_content_extractor_trait() {
-        let dir = std::env::temp_dir().join(format!("escruta-extract-test-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-
         let extractor = NativeContentExtractor::new().unwrap();
 
-        // 1. Real PDF file
+        // 1. Real PDF bytes
         let mut pdf_builder = pdf_oxide::writer::DocumentBuilder::new().title("Paper Title");
         pdf_builder
             .page(pdf_oxide::writer::PageSize::Letter)
             .heading(1, "Abstract")
             .text("Native Rust PDF extraction works without Python.")
             .done();
-        let pdf_path = dir.join("upload-1.bin");
-        tokio::fs::write(&pdf_path, pdf_builder.build().unwrap())
-            .await
-            .unwrap();
         let pdf_resp = extractor
-            .extract_file(&pdf_path, "paper.pdf")
+            .extract_bytes(pdf_builder.build().unwrap(), "paper.pdf")
             .await
-            .expect("extract pdf file");
+            .expect("extract pdf bytes");
         assert_eq!(pdf_resp.title.as_deref(), Some("Paper Title"));
         assert!(pdf_resp
             .content
@@ -371,7 +358,7 @@ mod tests {
             .unwrap_or("")
             .contains("Native Rust PDF extraction"));
 
-        // 2. Real DOCX file
+        // 2. Real DOCX bytes
         let mut docx_buf = std::io::Cursor::new(Vec::new());
         office_oxide::create::create_from_markdown_to_writer(
             "# Study Notes\n\nKey takeaway from chapter 1.\n",
@@ -379,14 +366,10 @@ mod tests {
             &mut docx_buf,
         )
         .unwrap();
-        let docx_path = dir.join("upload-2.bin");
-        tokio::fs::write(&docx_path, docx_buf.into_inner())
-            .await
-            .unwrap();
         let docx_resp = extractor
-            .extract_file(&docx_path, "notes.docx")
+            .extract_bytes(docx_buf.into_inner(), "notes.docx")
             .await
-            .expect("extract docx file");
+            .expect("extract docx bytes");
         assert!(docx_resp
             .content
             .as_deref()
@@ -394,10 +377,9 @@ mod tests {
             .contains("Key takeaway from chapter 1."));
 
         // 3. Reject unsupported audio file
-        let mp3_path = dir.join("upload-3.bin");
-        tokio::fs::write(&mp3_path, b"ID3fake").await.unwrap();
-        assert!(extractor.extract_file(&mp3_path, "audio.mp3").await.is_err());
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        assert!(extractor
+            .extract_bytes(b"ID3fake".to_vec(), "audio.mp3")
+            .await
+            .is_err());
     }
 }

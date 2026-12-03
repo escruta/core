@@ -1,6 +1,7 @@
 use std::env;
-use std::path::PathBuf;
 use url::Url;
+
+pub const DEFAULT_DEV_INTERNAL_SECRET: &str = "escruta-dev-internal-secret";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbAuthLevel {
@@ -24,6 +25,7 @@ impl DbAuthLevel {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub port: u16,
+    pub log_format: String,
     pub db_url: String,
     pub db_namespace: String,
     pub db_database: String,
@@ -31,6 +33,21 @@ pub struct AppConfig {
     pub db_password: String,
     pub db_token: String,
     pub db_auth_level: DbAuthLevel,
+    pub db_auto_migrate: bool,
+    /// Base URL for the Cloudflare Worker bindings gateway (e.g. `http://bindings.internal`).
+    /// When empty, Escruta Core runs in standalone local-development mode (in-memory blob
+    /// storage, local in-process queue consumer, and direct Axum WebSockets).
+    pub bindings_url: String,
+    /// Optional local-dev fallback URL (`http://host.docker.internal:<port>/_bindings`)
+    /// used automatically on Docker Desktop where `host.docker.internal` reaches local `workerd`.
+    pub dev_host_bindings_url: String,
+    /// Optional local-dev fallback DB URL (`http://host.docker.internal:<port>`)
+    /// used automatically on Docker Desktop to reach host SurrealDB 4.
+    pub dev_host_db_url: String,
+    /// Shared secret used to authenticate Worker <-> Container internal calls and sign
+    /// short-lived WebSocket connection tickets.
+    pub internal_secret: String,
+    pub ws_ticket_ttl_seconds: u64,
     pub ai_base_url: String,
     pub ai_api_key: String,
     pub ai_model: String,
@@ -41,24 +58,21 @@ pub struct AppConfig {
     pub auth_code_ttl_seconds: u64,
     pub auth_code_max_attempts: i64,
     pub auth_verification_token_ttl_seconds: u64,
-    pub mail_host: String,
-    pub mail_port: u16,
-    pub mail_username: String,
-    pub mail_password: String,
-    pub mail_smtp_auth: bool,
-    pub mail_smtp_starttls: bool,
+    /// Sender address for Cloudflare Email Service transactional emails.
     pub mail_from: String,
+    /// Log verification code at INFO level when no email transport is configured.
     pub mail_log_code: bool,
-    pub mail_health_enabled: bool,
-    pub uploads_dir: PathBuf,
-    pub jobs_max_concurrency: usize,
+    /// Optional Cloudflare Email Service REST API credentials for standalone deployments
+    /// outside Cloudflare Workers/Containers.
+    pub cf_account_id: String,
+    pub cf_api_token: String,
+    pub cf_email_api_base_url: String,
     pub jobs_summary_parallelism: usize,
     pub jobs_summary_max_chunks: usize,
     pub rate_limit_enabled: bool,
     pub rate_limit_auth: i64,
     pub rate_limit_chat: i64,
     pub rate_limit_window_seconds: u64,
-    pub sse_heartbeat_ms: u64,
 }
 
 impl AppConfig {
@@ -67,17 +81,34 @@ impl AppConfig {
             .or_else(|| env_u16("PORT"))
             .unwrap_or(8080);
 
-        let default_uploads = env::temp_dir().join("escruta-uploads");
+        let bindings_url = env_string("ESCRUTA_BINDINGS_URL", "").trim().to_string();
+        let internal_secret = env_string("ESCRUTA_INTERNAL_SECRET", "")
+            .trim()
+            .to_string();
+        let resolved_secret = if internal_secret.is_empty() {
+            DEFAULT_DEV_INTERNAL_SECRET.to_string()
+        } else {
+            internal_secret
+        };
 
         Self {
             port,
-            db_url: env_string("ESCRUTA_DB_URL", "ws://localhost:8000"),
+            log_format: env_string("ESCRUTA_LOG_FORMAT", "pretty"),
+            db_url: env_string("ESCRUTA_DB_URL", "http://localhost:8000"),
             db_namespace: env_string("ESCRUTA_DB_NAMESPACE", "main"),
             db_database: env_string("ESCRUTA_DB_DATABASE", "main"),
             db_user: env_string("ESCRUTA_DB_USER", "root"),
             db_password: env_string("ESCRUTA_DB_PASSWORD", "root"),
             db_token: env_string("ESCRUTA_DB_TOKEN", ""),
             db_auth_level: DbAuthLevel::parse(&env_string("ESCRUTA_DB_AUTH_LEVEL", "root")),
+            db_auto_migrate: env_bool("ESCRUTA_DB_AUTO_MIGRATE", true),
+            bindings_url,
+            dev_host_bindings_url: env_string("ESCRUTA_DEV_HOST_BINDINGS_URL", "")
+                .trim()
+                .to_string(),
+            dev_host_db_url: env_string("ESCRUTA_DEV_HOST_DB_URL", "").trim().to_string(),
+            internal_secret: resolved_secret,
+            ws_ticket_ttl_seconds: env_u64("ESCRUTA_WS_TICKET_TTL_SECONDS", 60).clamp(10, 600),
             ai_base_url: env_string("ESCRUTA_AI_BASE_URL", ""),
             ai_api_key: env_string("ESCRUTA_AI_API_KEY", ""),
             ai_model: env_string("ESCRUTA_AI_MODEL", ""),
@@ -91,44 +122,34 @@ impl AppConfig {
                 "ESCRUTA_AUTH_VERIFICATION_TOKEN_TTL_SECONDS",
                 900,
             ),
-            mail_host: env_string("ESCRUTA_MAIL_HOST", ""),
-            mail_port: env_u16("ESCRUTA_MAIL_PORT").unwrap_or(587),
-            mail_username: env_string("ESCRUTA_MAIL_USERNAME", ""),
-            mail_password: env_string("ESCRUTA_MAIL_PASSWORD", ""),
-            mail_smtp_auth: env_bool("ESCRUTA_MAIL_SMTP_AUTH", true),
-            mail_smtp_starttls: env_bool("ESCRUTA_MAIL_SMTP_STARTTLS", true),
             mail_from: env_string("ESCRUTA_MAIL_FROM", "noreply@escruta.com"),
             mail_log_code: env_bool("ESCRUTA_MAIL_LOG_CODE", true),
-            mail_health_enabled: env_bool("ESCRUTA_MAIL_HEALTH_ENABLED", false),
-            uploads_dir: env::var("ESCRUTA_UPLOADS_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or(default_uploads),
-            jobs_max_concurrency: env_usize("ESCRUTA_JOBS_MAX_CONCURRENCY", 10).max(1),
+            cf_account_id: env_string("ESCRUTA_CF_ACCOUNT_ID", "").trim().to_string(),
+            cf_api_token: env_string("ESCRUTA_CF_API_TOKEN", "").trim().to_string(),
+            cf_email_api_base_url: env_string(
+                "ESCRUTA_CF_EMAIL_API_BASE_URL",
+                "https://api.cloudflare.com/client/v4",
+            ),
             jobs_summary_parallelism: env_usize("ESCRUTA_JOBS_SUMMARY_PARALLELISM", 5).max(1),
             jobs_summary_max_chunks: env_usize("ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS", 12),
             rate_limit_enabled: env_bool("ESCRUTA_RATE_LIMIT_ENABLED", true),
             rate_limit_auth: env_i64("ESCRUTA_RATE_LIMIT_AUTH", 10),
             rate_limit_chat: env_i64("ESCRUTA_RATE_LIMIT_CHAT", 30),
             rate_limit_window_seconds: env_u64("ESCRUTA_RATE_LIMIT_WINDOW", 60),
-            sse_heartbeat_ms: env_u64("ESCRUTA_SSE_HEARTBEAT_MS", 25_000),
         }
     }
 
+    /// Returns `true` when running behind the Cloudflare Worker bindings gateway.
+    pub fn is_cloudflare_serverless(&self) -> bool {
+        !self.bindings_url.trim().is_empty()
+    }
+
     /// Returns a clean SurrealDB 4 endpoint suitable for `surrealdb::engine::any::connect`.
-    /// Accepts SurrealDB Earth endpoints (e.g. `wss://<instance-id>.surrealdb.earth/rpc` or
-    /// `https://<instance-id>.surrealdb.earth`), local WebSocket/HTTP URLs, and embedded
+    /// Accepts SurrealDB Earth endpoints (e.g. `https://<instance-id>.surrealdb.earth/rpc` or
+    /// `wss://<instance-id>.surrealdb.earth/rpc`), local HTTP/WebSocket URLs, and embedded
     /// `mem://` / `memory` / `surrealkv://` paths.
     pub fn surreal_endpoint(&self) -> anyhow::Result<String> {
         normalize_surreal_url(&self.db_url)
-    }
-
-    /// Returns `true` when the configured endpoint uses a protocol that supports
-    /// SurrealDB `LIVE SELECT` subscriptions (`ws://`, `wss://`, or embedded engines).
-    pub fn supports_live_queries(&self) -> bool {
-        let lower = self.db_url.trim().to_ascii_lowercase();
-        !lower.starts_with("http://") && !lower.starts_with("https://")
     }
 }
 
@@ -149,8 +170,9 @@ pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
-        // Convenience: bare hostnames like `<instance-id>.surrealdb.earth` default to WSS.
-        format!("wss://{trimmed}")
+        // Bare hostnames like `<instance-id>.surrealdb.earth` default to stateless HTTPS RPC
+        // so serverless containers never hold idle persistent sockets open.
+        format!("https://{trimmed}")
     };
 
     let mut parsed = Url::parse(&with_scheme)?;
@@ -160,8 +182,7 @@ pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
     }
 
     // SurrealDB's Rust SDK joins `rpc` and `health` onto the base URL.
-    // Strip any trailing `/rpc` or `/` from Earth Studio endpoints (e.g.
-    // `wss://<id>.surrealdb.earth/rpc`) so the SDK never produces `/rpc/rpc`.
+    // Strip any trailing `/rpc` or `/` from Earth Studio endpoints so the SDK never produces `/rpc/rpc`.
     let stripped = {
         let path = parsed.path().trim_end_matches('/');
         path.strip_suffix("/rpc").unwrap_or(path).to_string()
@@ -217,26 +238,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_surrealdb_earth_wss_endpoint() {
+    fn normalizes_surrealdb_earth_endpoints() {
         assert_eq!(
-            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc").unwrap(),
-            "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
+            normalize_surreal_url("https://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc")
+                .unwrap(),
+            "https://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
         );
         assert_eq!(
-            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc/").unwrap(),
+            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc/")
+                .unwrap(),
             "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
         );
         assert_eq!(
             normalize_surreal_url("06gq7rerilpj12gv0o92kbshsk.surrealdb.earth").unwrap(),
-            "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
+            "https://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
         );
     }
 
     #[test]
     fn normalizes_http_and_local_endpoints() {
         assert_eq!(
-            normalize_surreal_url("https://abc.surrealdb.earth/rpc").unwrap(),
-            "https://abc.surrealdb.earth"
+            normalize_surreal_url("http://localhost:8000").unwrap(),
+            "http://localhost:8000"
         );
         assert_eq!(
             normalize_surreal_url("ws://localhost:8000").unwrap(),

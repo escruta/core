@@ -85,7 +85,9 @@ impl AuthCodeService {
             .await?
             .check()?;
 
-        self.email_sender.send_verification_code(&email, &code).await;
+        self.email_sender
+            .send_verification_code(&email, &code)
+            .await?;
         Ok(())
     }
 

@@ -171,7 +171,7 @@ async fn generate_summary(
         StatusCode::ACCEPTED,
         Json(JobStartedResponse::simple(
             job_id,
-            "Summary generation started. It will be published via SSE when ready.",
+            "Summary generation started. It will be published in real time when ready.",
         )),
     )))
 }
@@ -235,7 +235,7 @@ async fn delete_summary(
     if updated.is_empty() {
         return Ok(StatusCode::NOT_FOUND);
     }
-    state.notebook_context.evict();
+    state.notebook_context.evict(notebook_id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -649,7 +649,7 @@ async fn execute_stream_chat(
     )
     .await?;
     let _ = touch_notebook_last_activity(&state.db, params.notebook_id).await;
-    publish_conversation_updated(&state, params.owner_id, params.notebook_id, &conv_row);
+    publish_conversation_updated(&state, params.owner_id, params.notebook_id, &conv_row).await;
 
     let (sink, response) = SseSender::channel();
     sink.send_json(
@@ -956,7 +956,7 @@ async fn finalize_stream(
         }
 
         record_learning_turn_quietly(state, params.notebook_id, params.mode).await;
-        publish_conversation_updated(state, params.owner_id, params.notebook_id, &conv);
+        publish_conversation_updated(state, params.owner_id, params.notebook_id, &conv).await;
         Ok(())
     }
     .await;
@@ -1016,7 +1016,8 @@ async fn handle_stream_error(
         .await
         {
             let _ = touch_notebook_last_activity(&state.db, params.notebook_id).await;
-            publish_conversation_updated(state, params.owner_id, params.notebook_id, &updated);
+            publish_conversation_updated(state, params.owner_id, params.notebook_id, &updated)
+                .await;
         }
     }
 
@@ -1102,7 +1103,7 @@ async fn handle_stream_cancelled(
     }
 
     if let Ok(conv) = updated {
-        publish_conversation_updated(state, params.owner_id, params.notebook_id, &conv);
+        publish_conversation_updated(state, params.owner_id, params.notebook_id, &conv).await;
     }
 }
 
@@ -1392,26 +1393,29 @@ async fn upsert_conversation(
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to load conversation")))
 }
 
-fn publish_conversation_updated(
+async fn publish_conversation_updated(
     state: &AppState,
     owner_id: Uuid,
     notebook_id: Uuid,
     conv: &ConversationRow,
 ) {
-    state.sse_notifications.publish(
-        owner_id,
-        "conversation.updated",
-        &json!({
-            "notebookId": notebook_id.to_string(),
-            "conversationId": conv.id,
-            "title": conv.title,
-            "mode": conv.mode,
-            "status": conv.status,
-            "hasUnseenReply": conv.has_unseen_reply,
-            "createdAt": conv.created_at.map(|t| t.to_rfc3339()),
-            "updatedAt": conv.updated_at.map(|t| t.to_rfc3339()),
-        }),
-    );
+    state
+        .realtime
+        .publish(
+            owner_id,
+            "conversation.updated",
+            &json!({
+                "notebookId": notebook_id.to_string(),
+                "conversationId": conv.id,
+                "title": conv.title,
+                "mode": conv.mode,
+                "status": conv.status,
+                "hasUnseenReply": conv.has_unseen_reply,
+                "createdAt": conv.created_at.map(|t| t.to_rfc3339()),
+                "updatedAt": conv.updated_at.map(|t| t.to_rfc3339()),
+            }),
+        )
+        .await;
 }
 
 async fn record_learning_turn_quietly(state: &AppState, notebook_id: Uuid, mode: ChatMode) {

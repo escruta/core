@@ -4,7 +4,7 @@ use crate::models::{
     DbLearningMemory, LearningMemoryDTO, LearningMemoryRow, LearningMemoryUpdateDTO,
     LearningSignalRequest, PracticeStats, ProficiencyLevel, SignalOutcome, SignalSource,
 };
-use crate::services::sse_notifications::SseNotificationService;
+use crate::services::realtime::RealtimeService;
 use axum::http::StatusCode;
 use chrono::Utc;
 use regex::Regex;
@@ -56,12 +56,12 @@ impl PromptMemorySnapshot {
 #[derive(Clone)]
 pub struct LearningMemoryService {
     db: Db,
-    sse: SseNotificationService,
+    realtime: RealtimeService,
 }
 
 impl LearningMemoryService {
-    pub fn new(db: Db, sse: SseNotificationService) -> Self {
-        Self { db, sse }
+    pub fn new(db: Db, realtime: RealtimeService) -> Self {
+        Self { db, realtime }
     }
 
     pub async fn get_memory(&self, notebook_id: Uuid) -> AppResult<LearningMemoryDTO> {
@@ -641,7 +641,9 @@ impl LearningMemoryService {
         if let Some(owner_rid) = owner_rid
             && let Ok(owner_id) = record_id_to_uuid(&owner_rid)
         {
-            self.sse.publish(owner_id, "learningMemory.updated", dto);
+            self.realtime
+                .publish(owner_id, "learningMemory.updated", dto)
+                .await;
         }
     }
 }

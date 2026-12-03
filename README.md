@@ -1,135 +1,179 @@
-# Escruta - Core
+# Escruta - Core (Serverless)
 
-This is the core engine of the Escruta research assistant platform. Built with Rust, Axum, Tokio, and SurrealDB 4, it handles the
-business logic, document processing, AI orchestration, real-time notifications, and persistent storage for your research data.
+Serverless core backend engine for the Escruta research assistant platform, architected for **Cloudflare Workers + Cloudflare Containers + Cloudflare Queues + Cloudflare R2 + Durable Objects + Cloudflare Email Service + SurrealDB Earth**, configured and managed with the **Cloudflare CLI (`cf`)** and typed `cloudflare.config.ts`.
 
-Built with Rust (edition 2024), Axum, Tokio, SurrealDB 4 (compatible with **SurrealDB Earth** and self-hosted SurrealDB 4), reqwest, lettre, pdf_oxide, office_oxide, trafilatura, and htmd.
+## Architecture
+
+```text
+@app/ (Tauri / Web)
+  ├── HTTPS + Chat SSE Stream ──► Cloudflare Worker (worker/src/index.ts)
+  │                                  ├── Stateless CoreContainer pool (Rust Axum, scale-to-zero)
+  │                                  │     └── Outbound intercept: http://bindings.internal
+  │                                  │           ├── R2 (UPLOADS)            ← uploaded files
+  │                                  │           ├── Queues (JOBS_QUEUE)     ← async job dispatch
+  │                                  │           ├── Email Service (EMAIL)   ← OTP emails
+  │                                  │           └── Durable Objects         ← realtime events
+  │                                  └── Queue Consumer (escruta-jobs → DLQ)
+  │                                        └── POST /internal/jobs/{source|tool}/{jobId}
+  └── WSS /api/notifications/ws ──► Edge HMAC ticket check ──► UserRealtimeHub DO
+                                                               (WebSocket Hibernation)
+```
+
+Key serverless principles enforced across `core/`:
+
+- **Typed Cloudflare configuration (`cloudflare.config.ts`)**: Workers, Durable Objects, Containers, R2, Queues, Email Service, and triggers are declared in TypeScript with `cf/config`, inferring `Env` and `ctx.exports` types automatically into `.cloudflare/types/index.d.ts`.
+- **Zero detached background tasks**: All job scheduling uses Cloudflare Queues (`JOBS_QUEUE`) with automatic retries and a dead-letter queue (`escruta-jobs-dlq`).
+- **Zero local disk state**: Uploaded files (PDF, DOCX, XLSX, PPTX, HTML, CSV, Markdown) are stored in Cloudflare R2 (`UPLOADS`), extracted in memory (`pdf_oxide`, `office_oxide`, `trafilatura`), and deleted immediately after indexing.
+- **Scale-to-zero real-time**: Notifications use per-user Durable Objects (`UserRealtimeHub`) with the **WebSocket Hibernation API** (zero duration charges while idle, zero persistent SurrealDB `LIVE SELECT` sockets).
+- **Stateless containers & DB**: No in-memory session/context caches (`moka`), no in-process Prometheus counters, and stateless HTTPS RPC to **SurrealDB Earth**.
+- **Native transactional email**: Verification OTPs are sent through **Cloudflare Email Service** (`bindings.sendEmail()`, or the Cloudflare Email Service REST API in standalone mode).
 
 ## Getting Started
 
 ### Prerequisites
 
-- Rust toolchain (1.88+ / edition 2024).
-- A **SurrealDB Earth** instance (serverless SurrealDB 4 on Cloudflare) or Docker for local SurrealDB 4 development.
-- An OpenAI-compatible API.
+- Rust toolchain (`1.88+` / edition 2024)
+- Node.js + `pnpm` (for Cloudflare CLI `cf` and Worker tooling)
+- Docker (for building/running Cloudflare Containers and optional local SurrealDB 4)
+- A **SurrealDB Earth** instance (recommended) or local SurrealDB 4 via `docker compose up -d`
+- An OpenAI-compatible AI API
 
-### Option A: Connect to SurrealDB Earth
+### Option A: Cloudflare Serverless Deployment (`cf`)
 
-1. Create a SurrealDB Earth instance from [SurrealDB Studio](https://studio.surrealdb.com) or via CLI:
+1. **Install dependencies and sign in to Cloudflare**:
 
    ```bash
-   surreal cloud instance create escruta --region earth
+   pnpm install
+   pnpm exec cf auth login
    ```
 
-2. Create a system user (or copy an authentication token) in the instance's **Authentication** / **Connect** panel in Studio.
+2. **Provision Cloudflare resources** (once per account):
 
-3. Point `ESCRUTA_DB_URL` at your Earth endpoint:
-
-   ```env
-   ESCRUTA_DB_URL=wss://<instance-id>.surrealdb.earth/rpc
-   ESCRUTA_DB_NAMESPACE=main
-   ESCRUTA_DB_DATABASE=main
-   ESCRUTA_DB_USER=<username>
-   ESCRUTA_DB_PASSWORD=<password>
-   # Or authenticate with a JWT token instead of user/password:
-   # ESCRUTA_DB_TOKEN=<token>
+   ```bash
+   pnpm exec cf r2 buckets create --name escruta-uploads
+   pnpm exec cf queues create --queue-name escruta-jobs
+   pnpm exec cf queues create --queue-name escruta-jobs-dlq
    ```
 
-   SurrealDB Earth auto-creates namespaces/databases on first use, supports WebSocket (`wss://`, recommended for persistent connections and `LIVE SELECT` SSE fan-out) as well as HTTP (`https://`), and scales to zero automatically when idle.
+   Ensure your sender domain is onboarded in **Cloudflare Email Service** (`ESCRUTA_MAIL_FROM`).
 
-### Option B: Local Development with Docker
+3. **Configure production secrets**:
 
-Spin up a local SurrealDB 4 (SurrealKV) server with a single command:
+   ```bash
+   pnpm exec cf workers secrets update ESCRUTA_INTERNAL_SECRET --worker escruta-core
+   pnpm exec cf workers secrets update ESCRUTA_DB_URL --worker escruta-core
+   pnpm exec cf workers secrets update ESCRUTA_DB_USER --worker escruta-core
+   pnpm exec cf workers secrets update ESCRUTA_DB_PASSWORD --worker escruta-core
+   # Or token auth instead of user/password:
+   # pnpm exec cf workers secrets update ESCRUTA_DB_TOKEN --worker escruta-core
+   pnpm exec cf workers secrets update ESCRUTA_AI_BASE_URL --worker escruta-core
+   pnpm exec cf workers secrets update ESCRUTA_AI_API_KEY --worker escruta-core
+   pnpm exec cf workers secrets update ESCRUTA_AI_MODEL --worker escruta-core
+   ```
+
+   Point `ESCRUTA_DB_URL` at your SurrealDB Earth HTTPS endpoint (e.g. `https://<instance-id>.surrealdb.earth`). You can also upload all secrets alongside a deployment via `pnpm exec cf deploy --secrets-file .dev.vars`.
+
+4. **Build and deploy Worker + Container image**:
+
+   ```bash
+   pnpm deploy
+   ```
+
+   Or build once into `.cloudflare/output/v1/` and deploy the prebuilt artifact in CI:
+
+   ```bash
+   pnpm build
+   pnpm exec cf deploy --prebuilt
+   ```
+
+### Option B: Local Serverless Development (`cf dev`)
+
+1. Copy `.dev.vars.example` to `.dev.vars` and fill in your SurrealDB + AI credentials.
+2. Make sure Docker is running locally.
+3. Start the full Cloudflare Workers + Containers + R2 + Queues + Durable Objects local runtime:
+
+   ```bash
+   pnpm install
+   pnpm dev
+   ```
+
+### Option C: Standalone Local Rust Development (without `cf`)
+
+When `ESCRUTA_BINDINGS_URL` is unset, the Rust binary automatically runs in standalone local-development mode (in-memory blob store, local in-process queue consumer, Axum WebSocket endpoint on `/api/notifications/ws`, and verification code logging when Cloudflare Email Service credentials are omitted):
 
 ```bash
 docker compose up -d
+cargo run
 ```
-
-By default, Escruta Core connects to `ws://localhost:8000` (`main`/`main`, `root`/`root`).
 
 ## Configuration
 
-### Environment Variables
+### Worker / Container Variables (`cloudflare.config.ts` & Secrets)
 
-The application is configured via environment variables (and optionally a local `.env` file).
+| Variable                                      | Description                                                                                       | Default                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `ESCRUTA_INTERNAL_SECRET`                     | Shared secret authenticating Worker ↔ Container internal routes and HMAC-SHA256 WebSocket tickets | (Required in prod)                         |
+| `ESCRUTA_CONTAINER_POOL_SIZE`                 | Number of stateless container Durable Objects in the routing pool                                 | `3`                                        |
+| `ESCRUTA_CONTAINER_INSTANCE_TYPE`             | Cloudflare Container instance (`lite`, `basic`, `standard-1`..`standard-4`)                       | `basic`                                    |
+| `ESCRUTA_CONTAINER_INACTIVITY_MS`             | Scale-to-zero inactivity timeout in milliseconds                                                  | `300000` (5m)                              |
+| `ESCRUTA_JOB_MAX_ATTEMPTS`                    | Total queue delivery attempts (`1 + maxRetries`)                                                  | `4`                                        |
+| `ESCRUTA_DB_URL`                              | SurrealDB 4 / SurrealDB Earth URL (`https://`, `http://`, `wss://`, `ws://`)                      | `http://localhost:8000`                    |
+| `ESCRUTA_DB_NAMESPACE`                        | SurrealDB namespace                                                                               | `main`                                     |
+| `ESCRUTA_DB_DATABASE`                         | SurrealDB database                                                                                | `main`                                     |
+| `ESCRUTA_DB_USER`                             | SurrealDB username (ignored when `ESCRUTA_DB_TOKEN` is set)                                       | `root`                                     |
+| `ESCRUTA_DB_PASSWORD`                         | SurrealDB password                                                                                | `root`                                     |
+| `ESCRUTA_DB_TOKEN`                            | Optional SurrealDB JWT/Bearer token                                                               |                                            |
+| `ESCRUTA_DB_AUTH_LEVEL`                       | Auth scope (`root`, `namespace`, `database`, `none`)                                              | `root`                                     |
+| `ESCRUTA_DB_AUTO_MIGRATE`                     | Run embedded migrations on startup (set `false` if using `escruta-core migrate` in CI)            | `true`                                     |
+| `ESCRUTA_AI_BASE_URL`                         | OpenAI-compatible AI provider base URL                                                            | (Required)                                 |
+| `ESCRUTA_AI_API_KEY`                          | AI provider API key                                                                               | (Required)                                 |
+| `ESCRUTA_AI_MODEL`                            | Chat/generation model ID                                                                          | (Required)                                 |
+| `ESCRUTA_AI_SESSION_HEADER`                   | Optional custom session/routing header name                                                       |                                            |
+| `ESCRUTA_AI_SESSION_ID`                       | Value for the custom session header                                                               |                                            |
+| `ESCRUTA_MAIL_FROM`                           | Sender address configured in Cloudflare Email Service                                             | `noreply@escruta.com`                      |
+| `ESCRUTA_MAIL_LOG_CODE`                       | Log verification code at INFO when email transport is unconfigured                                | `true` (`false` in `cloudflare.config.ts`) |
+| `ESCRUTA_CF_ACCOUNT_ID`                       | Optional Cloudflare Account ID for Email Service REST API (standalone mode)                       |                                            |
+| `ESCRUTA_CF_API_TOKEN`                        | Optional Cloudflare API token for Email Service REST API (standalone mode)                        |                                            |
+| `ESCRUTA_WS_TICKET_TTL_SECONDS`               | Short-lived WebSocket auth ticket lifetime (seconds)                                              | `60`                                       |
+| `ESCRUTA_SESSION_EXPIRATION_SECONDS`          | Access token expiration interval (seconds)                                                        | `3600`                                     |
+| `ESCRUTA_AUTH_CODE_LENGTH`                    | Email OTP length (digits)                                                                         | `6`                                        |
+| `ESCRUTA_AUTH_CODE_TTL_SECONDS`               | Email OTP lifetime (seconds)                                                                      | `600`                                      |
+| `ESCRUTA_AUTH_CODE_MAX_ATTEMPTS`              | Max OTP verification attempts                                                                     | `5`                                        |
+| `ESCRUTA_AUTH_VERIFICATION_TOKEN_TTL_SECONDS` | Registration verification token lifetime (seconds)                                                | `900`                                      |
+| `ESCRUTA_JOBS_SUMMARY_PARALLELISM`            | Parallel AI calls per source summary                                                              | `5`                                        |
+| `ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS`             | Max chunks sampled per large source summary                                                       | `12`                                       |
+| `ESCRUTA_RATE_LIMIT_ENABLED`                  | Enable SurrealDB-backed rate limiting                                                             | `true`                                     |
+| `ESCRUTA_RATE_LIMIT_AUTH`                     | Auth requests per window                                                                          | `10`                                       |
+| `ESCRUTA_RATE_LIMIT_CHAT`                     | Chat/tool requests per window                                                                     | `30`                                       |
+| `ESCRUTA_RATE_LIMIT_WINDOW`                   | Rate limit window in seconds                                                                      | `60`                                       |
+| `ESCRUTA_LOG_FORMAT`                          | Log format (`json` in Containers, `pretty` locally)                                               | `pretty`                                   |
+| `RUST_LOG`                                    | Tracing filter (`info`, `escruta_core=debug`, etc.)                                               | `info`                                     |
 
-| Variable                                      | Description                                                                   | Default                    |
-| --------------------------------------------- | ----------------------------------------------------------------------------- | -------------------------- |
-| `ESCRUTA_PORT`                                | Backend port (falls back to `PORT`)                                           | `8080`                     |
-| `ESCRUTA_DB_URL`                              | SurrealDB 4 / SurrealDB Earth URL (`wss://`, `ws://`, `https://`, `http://`)  | `ws://localhost:8000`      |
-| `ESCRUTA_DB_NAMESPACE`                        | SurrealDB namespace                                                           | `main`                     |
-| `ESCRUTA_DB_DATABASE`                         | SurrealDB database                                                            | `main`                     |
-| `ESCRUTA_DB_USER`                             | SurrealDB system username (ignored when `ESCRUTA_DB_TOKEN` is set)            | `root`                     |
-| `ESCRUTA_DB_PASSWORD`                         | SurrealDB system password                                                     | `root`                     |
-| `ESCRUTA_DB_TOKEN`                            | Optional SurrealDB JWT/Bearer token (takes precedence over user/password)     |                            |
-| `ESCRUTA_DB_AUTH_LEVEL`                       | System auth scope (`root`, `namespace`, `database`, or `none`)                | `root`                     |
-| `ESCRUTA_JOBS_MAX_CONCURRENCY`                | Max concurrent AI/source jobs                                                 | `10`                       |
-| `ESCRUTA_JOBS_SUMMARY_PARALLELISM`            | Parallel AI calls per source summary                                          | `5`                        |
-| `ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS`             | Max chunks sampled per summary of a large source                              | `12`                       |
-| `ESCRUTA_RATE_LIMIT_ENABLED`                  | Enable SurrealDB-backed request rate limiting                                 | `true`                     |
-| `ESCRUTA_RATE_LIMIT_AUTH`                     | Auth requests per window (email + IP)                                         | `10`                       |
-| `ESCRUTA_RATE_LIMIT_CHAT`                     | Chat/tool requests per window (user)                                          | `30`                       |
-| `ESCRUTA_RATE_LIMIT_WINDOW`                   | Rate limit window in seconds                                                  | `60`                       |
-| `ESCRUTA_AI_BASE_URL`                         | Base URL for the OpenAI-compatible AI provider                                | (Required)                 |
-| `ESCRUTA_AI_API_KEY`                          | API Key for the AI provider                                                   | (Required)                 |
-| `ESCRUTA_AI_MODEL`                            | AI model to use for chat                                                      | (Required)                 |
-| `ESCRUTA_AI_SESSION_HEADER`                   | Custom session header name for the AI provider                                | (Empty: header not sent)   |
-| `ESCRUTA_AI_SESSION_ID`                       | Value for the custom session header                                           | (Empty: header not sent)   |
-| `ESCRUTA_SESSION_EXPIRATION_SECONDS`          | Session expiration interval (seconds)                                         | `3600`                     |
-| `ESCRUTA_AUTH_CODE_LENGTH`                    | Verification code length (digits)                                             | `6`                        |
-| `ESCRUTA_AUTH_CODE_TTL_SECONDS`               | Verification code lifetime (seconds)                                          | `600`                      |
-| `ESCRUTA_AUTH_CODE_MAX_ATTEMPTS`              | Max verification attempts per code                                            | `5`                        |
-| `ESCRUTA_AUTH_VERIFICATION_TOKEN_TTL_SECONDS` | Registration token lifetime (seconds)                                         | `900`                      |
-| `ESCRUTA_MAIL_HOST`                           | SMTP host; empty disables email sending                                       |                            |
-| `ESCRUTA_MAIL_LOG_CODE`                       | Log verification code at INFO when email is not sent                          | `true`                     |
-| `ESCRUTA_MAIL_PORT`                           | SMTP port                                                                     | `587`                      |
-| `ESCRUTA_MAIL_USERNAME`                       | SMTP username                                                                 |                            |
-| `ESCRUTA_MAIL_PASSWORD`                       | SMTP password                                                                 |                            |
-| `ESCRUTA_MAIL_SMTP_AUTH`                      | Enable SMTP auth                                                              | `true`                     |
-| `ESCRUTA_MAIL_SMTP_STARTTLS`                  | Enable SMTP STARTTLS                                                          | `true`                     |
-| `ESCRUTA_MAIL_FROM`                           | Sender address for verification emails                                        | `noreply@escruta.com`      |
-| `ESCRUTA_UPLOADS_DIR`                         | Temporary directory for uploaded files                                        | `<tmpdir>/escruta-uploads` |
-| `ESCRUTA_SSE_HEARTBEAT_MS`                    | SSE heartbeat interval in milliseconds                                        | `25000`                    |
-| `RUST_LOG`                                    | Tracing log filter (e.g. `info`, `escruta_core=debug`)                        | `info`                     |
+## Database Migrations
 
-### Provider session header
+Migrations live in `migrations/` (`0001_initial_schema.surql`, `0002_serverless_paradigm.surql`) and run atomically inside transactions tracked in `_migrations`.
 
-Some OpenAI-compatible providers require a session or routing header. If your provider does, set:
-
-| Variable                    | Value                                   |
-| --------------------------- | --------------------------------------- |
-| `ESCRUTA_AI_SESSION_HEADER` | Header name required by the provider    |
-| `ESCRUTA_AI_SESSION_ID`     | Stable value sent with every AI request |
-
-If either variable is empty, no session header is sent.
-
-### Development Commands
+To run migrations explicitly in CI/CD (and optionally set `ESCRUTA_DB_AUTO_MIGRATE=false` for faster container cold starts):
 
 ```bash
-cargo run                  # Start development server
-cargo build --release      # Build optimized production binary
-cargo clippy --all-targets # Run lints
-cargo test                 # Run unit & integration tests
+cargo run -- migrate
 ```
 
-## Database Schema & Migrations
-
-SurrealQL schema migrations live in `migrations/` (starting with `0001_initial_schema.surql`) and are applied atomically inside a
-single `BEGIN TRANSACTION ... COMMIT TRANSACTION` block at startup, tracked in the `_migrations` table. This includes:
-
-- Domain tables with `SCHEMAFULL` definitions and `REFERENCE ON DELETE CASCADE` / `ON DELETE UNSET` referential integrity.
-- BM25 full-text search index (`FULLTEXT ANALYZER escruta_text BM25`) on `source_chunks.content`.
-- Distributed `DEFINE SEQUENCE` (`messages_seq`) for monotonic message IDs.
-- Auth sessions (`access_tokens`), email OTPs (`email_auth_codes`), registration verifications (`email_verifications`), rate limits (`rate_limits`), and real-time `LIVE SELECT` SSE fan-out (`sse_events`).
-
-## Testing
-
-Integration tests run against SurrealDB 4 (`ws://127.0.0.1:8000` by default via `docker compose up -d`), isolating each test in its own database, with in-process mocks for AI, content extraction, and SMTP providers.
-
-To run against a different SurrealDB 4 server or a SurrealDB Earth instance, set `ESCRUTA_TEST_DB_URL` (and optionally `ESCRUTA_TEST_DB_USER`, `ESCRUTA_TEST_DB_PASSWORD`, `ESCRUTA_TEST_DB_TOKEN`, `ESCRUTA_TEST_DB_NAMESPACE`, `ESCRUTA_TEST_DB_DATABASE`). You can also run against an embedded in-memory SurrealDB 4 engine with the optional `embedded` feature.
+## Development & Verification Commands
 
 ```bash
-cargo test --lib                                          # Unit tests only (no DB required)
-docker compose up -d && cargo test                        # Full unit + integration test suite against SurrealDB 4
+# Rust engine
+cargo test --lib                                          # Unit tests (no DB required)
+docker compose up -d && cargo test                        # Full integration suite against SurrealDB 4
 RUST_MIN_STACK=16777216 cargo test --features embedded    # Full suite using embedded SurrealDB 4 (mem://)
+cargo clippy --all-targets                                # Rust lints
+
+# Cloudflare CLI (cf) + Worker layer
+pnpm install                                              # Install cf & TypeScript tooling
+pnpm types                                                # Generate .cloudflare/types/index.d.ts via `cf workers types`
+pnpm check                                                # types + oxlint + oxfmt + tsc typecheck
+pnpm build                                                # Build output into .cloudflare/output/v1/ via `cf build`
+pnpm dev                                                  # Local Cloudflare Workers + Containers runtime (`cf dev`)
+pnpm deploy                                               # Build container & deploy to Cloudflare (`cf deploy`)
+pnpm exec cf observability tail --worker escruta-core     # Stream live Worker logs
 ```

@@ -1,9 +1,7 @@
-use crate::auth::AuthUser;
 use crate::db;
 use crate::state::AppState;
 use axum::extract::State;
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -14,12 +12,6 @@ pub fn public_router() -> Router<AppState> {
         .route("/actuator/health/liveness", get(liveness))
         .route("/actuator/health/readiness", get(readiness))
         .route("/actuator/info", get(info))
-}
-
-pub fn protected_router() -> Router<AppState> {
-    Router::new()
-        .route("/actuator/prometheus", get(prometheus))
-        .route("/actuator/metrics", get(metrics_overview))
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -52,25 +44,8 @@ async fn info() -> Json<Value> {
     Json(json!({
         "app": {
             "name": "Escruta Core",
-            "version": env!("CARGO_PKG_VERSION")
+            "version": env!("CARGO_PKG_VERSION"),
+            "runtime": "serverless"
         }
-    }))
-}
-
-async fn prometheus(_auth: AuthUser, State(state): State<AppState>) -> Response {
-    let body = state.prometheus.render();
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-    );
-    resp
-}
-
-async fn metrics_overview(_auth: AuthUser) -> Json<Value> {
-    Json(json!({
-        "names": [
-            "http.server.requests"
-        ]
     }))
 }

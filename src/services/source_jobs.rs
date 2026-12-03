@@ -9,20 +9,21 @@ use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, A
 use crate::services::chunk_indexing::ChunkIndexingService;
 use crate::services::extractor::ContentExtractor;
 use crate::services::notebook_context::NotebookContextService;
-use crate::services::sse_notifications::SseNotificationService;
+use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
+use crate::services::realtime::RealtimeService;
+use crate::services::storage::BlobStorage;
 use crate::services::touch_notebook_last_activity;
+use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures::stream::{self, StreamExt};
 use serde_json::json;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use surrealdb::types::RecordId;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const SUMMARY_CHUNK_SIZE: usize = 50_000;
-const STALE_JOB_MINUTES: i64 = 30;
+const STALE_JOB_MINUTES: i64 = 15;
 
 const SOURCE_SUMMARY_SYSTEM_PROMPT: &str = r#"You are an expert at distilling complex information into clear, concise summaries.
 Your task is to create a summary of the provided content that captures its essential information and main points.
@@ -68,12 +69,13 @@ const NOTEBOOK_SUMMARY_SCHEMA: &str = r#"{"summary": "string", "topics": ["strin
 #[derive(Clone)]
 pub struct SourceJobService {
     db: Db,
+    blob_storage: Arc<dyn BlobStorage>,
+    job_queue: Arc<dyn JobQueue>,
     extractor: Arc<dyn ContentExtractor>,
     chunk_indexing: ChunkIndexingService,
     notebook_context: NotebookContextService,
     ai: Arc<dyn AiProvider>,
-    sse: SseNotificationService,
-    job_slots: Arc<Semaphore>,
+    realtime: RealtimeService,
     summary_parallelism: usize,
     summary_max_chunks: usize,
 }
@@ -82,21 +84,24 @@ impl SourceJobService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Db,
+        blob_storage: Arc<dyn BlobStorage>,
+        job_queue: Arc<dyn JobQueue>,
         extractor: Arc<dyn ContentExtractor>,
         chunk_indexing: ChunkIndexingService,
         notebook_context: NotebookContextService,
         ai: Arc<dyn AiProvider>,
-        sse: SseNotificationService,
+        realtime: RealtimeService,
         config: &AppConfig,
     ) -> Self {
         Self {
             db,
+            blob_storage,
+            job_queue,
             extractor,
             chunk_indexing,
             notebook_context,
             ai,
-            sse,
-            job_slots: Arc::new(Semaphore::new(config.jobs_max_concurrency.max(1))),
+            realtime,
             summary_parallelism: config.jobs_summary_parallelism.max(1),
             summary_max_chunks: config.jobs_summary_max_chunks,
         }
@@ -106,7 +111,7 @@ impl SourceJobService {
         &self,
         source_id: Uuid,
         notebook_id: Uuid,
-        file_path: Option<String>,
+        storage_key: Option<String>,
         file_name: Option<String>,
     ) -> AppResult<Uuid> {
         let job_id = Uuid::now_v7();
@@ -119,7 +124,7 @@ impl SourceJobService {
                     notebook: $notebook,
                     job_type: 'EXTRACT',
                     status: 'PENDING',
-                    file_path: $file_path,
+                    storage_key: $storage_key,
                     file_name: $file_name,
                     version: 0,
                     created_at: $now,
@@ -130,13 +135,18 @@ impl SourceJobService {
             .bind(("id", rid("source_jobs", job_id)))
             .bind(("source", Some(rid("sources", source_id))))
             .bind(("notebook", Some(rid("notebooks", notebook_id))))
-            .bind(("file_path", file_path))
+            .bind(("storage_key", storage_key))
             .bind(("file_name", file_name))
             .bind(("now", now))
             .await?
             .check()?;
 
-        self.dispatch(job_id);
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Source,
+                job_id,
+            })
+            .await?;
         Ok(job_id)
     }
 
@@ -189,7 +199,12 @@ impl SourceJobService {
             .await?
             .check()?;
 
-        self.dispatch(job_id);
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Source,
+                job_id,
+            })
+            .await?;
         Ok(job_id)
     }
 
@@ -237,66 +252,20 @@ impl SourceJobService {
             .await?
             .check()?;
 
-        self.dispatch(job_id);
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Source,
+                job_id,
+            })
+            .await?;
         Ok(job_id)
     }
 
-    pub fn dispatch(&self, job_id: Uuid) {
-        let service = self.clone();
-        tokio::spawn(async move {
-            let Ok(_permit) = service.job_slots.clone().acquire_owned().await else {
-                return;
-            };
-            service.process_job(job_id).await;
-        });
-    }
-
-    pub async fn resume_pending_jobs(&self) {
-        match self
-            .db
-            .query(
-                "UPDATE source_jobs SET status = 'PENDING', updated_at = time::now() WHERE status = 'PROCESSING' RETURN VALUE id",
-            )
-            .await
-            .and_then(|r| r.check())
-        {
-            Ok(mut res) => {
-                let ids: Vec<RecordId> = res.take(0).unwrap_or_default();
-                if !ids.is_empty() {
-                    tracing::info!("Requeued {} orphaned source jobs", ids.len());
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Could not requeue orphaned source jobs: {}", e);
-                return;
-            }
-        }
-
-        let pending: Vec<RecordId> = match self
-            .db
-            .query(
-                "SELECT VALUE id FROM source_jobs WHERE status IN ['PENDING', 'PROCESSING'] ORDER BY created_at ASC",
-            )
-            .await
-            .and_then(|r| r.check())
-        {
-            Ok(mut res) => res.take(0).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-
-        if !pending.is_empty() {
-            tracing::info!("Resuming {} pending source jobs", pending.len());
-            for job_rid in pending {
-                if let Ok(job_id) = record_id_to_uuid(&job_rid) {
-                    self.dispatch(job_id);
-                }
-            }
-        }
-    }
-
-    pub async fn process_job(&self, job_id: Uuid) {
+    /// Executes a single queued source job idempotently.
+    /// Invoked by `POST /internal/jobs/source/{jobId}` from the Cloudflare Queue consumer.
+    pub async fn process_job(&self, job_id: Uuid, is_final_attempt: bool) -> JobExecutionOutcome {
         let stale_before = Utc::now() - ChronoDuration::minutes(STALE_JOB_MINUTES);
-        let claimed: Option<SourceJobRow> = match self
+        let claim_res = self
             .db
             .query(
                 r#"
@@ -310,22 +279,26 @@ impl SourceJobService {
             .bind(("id", rid("source_jobs", job_id)))
             .bind(("stale_before", stale_before))
             .await
-            .and_then(|r| r.check())
-        {
+            .and_then(|r| r.check());
+
+        let claimed: Option<SourceJobRow> = match claim_res {
             Ok(mut res) => res
                 .take::<Option<DbSourceJob>>(0)
                 .ok()
                 .flatten()
                 .and_then(|r| SourceJobRow::try_from(r).ok()),
-            Err(_) => None,
+            Err(err) => {
+                tracing::warn!("Transient DB error claiming source job {}: {}", job_id, err);
+                return JobExecutionOutcome::Retry(err.to_string());
+            }
         };
 
         let Some(mut job) = claimed else {
-            return;
+            return JobExecutionOutcome::Ack;
         };
 
         let Some(job_type) = SourceJobType::from_db_str(&job.r#type) else {
-            return;
+            return JobExecutionOutcome::Ack;
         };
 
         let run_result = match job_type {
@@ -354,8 +327,29 @@ impl SourceJobService {
                     .bind(("result", job.result.clone()))
                     .bind(("now", now))
                     .await;
+                if let Some(ref key) = job.storage_key {
+                    let _ = self.blob_storage.delete(key).await;
+                }
                 job.status = JobStatus::Completed.as_db_str().to_string();
                 self.publish_completion(&job, job_type, owner_id).await;
+                JobExecutionOutcome::Ack
+            }
+            Err(err) if !is_final_attempt && is_retryable_job_error(&err) => {
+                let err_msg = err.to_string();
+                tracing::warn!(
+                    "Retryable error in source job {} ({}): {}; requeuing",
+                    job_id,
+                    job.r#type,
+                    err_msg
+                );
+                let _ = self
+                    .db
+                    .query(
+                        "UPDATE $id SET status = 'PENDING', updated_at = time::now() RETURN NONE",
+                    )
+                    .bind(("id", rid("source_jobs", job.id)))
+                    .await;
+                JobExecutionOutcome::Retry(err_msg)
             }
             Err(err) => {
                 let err_msg = err.to_string();
@@ -430,14 +424,14 @@ impl SourceJobService {
                         let _ = touch_notebook_last_activity(&self.db, nb_id).await;
                     }
                 }
+                if let Some(ref key) = job.storage_key {
+                    let _ = self.blob_storage.delete(key).await;
+                }
                 job.error_message = Some(err_msg);
                 job.status = JobStatus::Failed.as_db_str().to_string();
                 self.publish_failure(&job, job_type).await;
+                JobExecutionOutcome::Ack
             }
-        }
-
-        if let Some(ref fp) = job.file_path {
-            let _ = tokio::fs::remove_file(fp).await;
         }
     }
 
@@ -458,15 +452,14 @@ impl SourceJobService {
             .transpose()?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
 
-        let (extracted_title, content) = if let Some(ref fp) = job.file_path {
-            let path = Path::new(fp);
-            if !path.exists() {
-                return Err(AppError::Internal(anyhow::anyhow!(
-                    "Uploaded file no longer exists"
-                )));
-            }
+        let (extracted_title, content) = if let Some(ref key) = job.storage_key {
+            let bytes = self.blob_storage.get(key).await?.ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!(
+                    "Uploaded file object '{key}' no longer exists in storage"
+                ))
+            })?;
             let fname = job.file_name.as_deref().unwrap_or("upload.bin");
-            let resp = self.extractor.extract_file(path, fname).await?;
+            let resp = self.extractor.extract_bytes(bytes, fname).await?;
             (None, resp.content.unwrap_or_default())
         } else if let Some(link) = source.link.as_deref().filter(|l| !l.trim().is_empty()) {
             let resp = self.extractor.extract_url(link).await?;
@@ -510,7 +503,7 @@ impl SourceJobService {
             .check()?;
 
         let _ = touch_notebook_last_activity(&self.db, source.notebook_id).await;
-        self.notebook_context.evict();
+        self.notebook_context.evict(source.notebook_id).await;
 
         let owner_id = self.find_source_owner(source.id).await?;
         Ok(owner_id)
@@ -543,7 +536,7 @@ impl SourceJobService {
             .check()?;
 
         let _ = touch_notebook_last_activity(&self.db, source.notebook_id).await;
-        self.notebook_context.evict();
+        self.notebook_context.evict(source.notebook_id).await;
         job.result = Some(summary);
 
         let owner_id = self.find_source_owner(source.id).await?;
@@ -586,7 +579,7 @@ impl SourceJobService {
             .check()?;
 
         job.result = Some(summary_dto.summary);
-        self.notebook_context.evict();
+        self.notebook_context.evict(notebook_id).await;
 
         let owner_id = self.find_notebook_owner(notebook_id).await?;
         Ok(owner_id)
@@ -600,7 +593,11 @@ impl SourceJobService {
             .await?
             .check()?;
         let owner_rid: Option<RecordId> = res.take(0)?;
-        owner_rid.as_ref().map(record_id_to_uuid).transpose().map_err(Into::into)
+        owner_rid
+            .as_ref()
+            .map(record_id_to_uuid)
+            .transpose()
+            .map_err(Into::into)
     }
 
     async fn find_notebook_owner(&self, notebook_id: Uuid) -> AppResult<Option<Uuid>> {
@@ -611,7 +608,11 @@ impl SourceJobService {
             .await?
             .check()?;
         let owner_rid: Option<RecordId> = res.take(0)?;
-        owner_rid.as_ref().map(record_id_to_uuid).transpose().map_err(Into::into)
+        owner_rid
+            .as_ref()
+            .map(record_id_to_uuid)
+            .transpose()
+            .map_err(Into::into)
     }
 
     async fn summarize_in_chunks(&self, content: &str) -> AppResult<String> {
@@ -728,18 +729,22 @@ impl SourceJobService {
         match job_type {
             SourceJobType::Extract | SourceJobType::SourceSummary => {
                 let payload = self.source_event_payload(job, SourceStatus::Ready).await;
-                self.sse.publish(owner_id, "source.updated", &payload);
+                self.realtime
+                    .publish(owner_id, "source.updated", &payload)
+                    .await;
             }
             SourceJobType::NotebookSummary => {
                 if let Some(nb_id) = job.notebook_id {
-                    self.sse.publish(
-                        owner_id,
-                        "summary.updated",
-                        &json!({
-                            "notebookId": nb_id.to_string(),
-                            "summary": job.result.as_deref().unwrap_or("")
-                        }),
-                    );
+                    self.realtime
+                        .publish(
+                            owner_id,
+                            "summary.updated",
+                            &json!({
+                                "notebookId": nb_id.to_string(),
+                                "summary": job.result.as_deref().unwrap_or("")
+                            }),
+                        )
+                        .await;
                 }
             }
         }
@@ -750,14 +755,16 @@ impl SourceJobService {
             if let Some(nb_id) = job.notebook_id
                 && let Ok(Some(owner_id)) = self.find_notebook_owner(nb_id).await
             {
-                self.sse.publish(
-                    owner_id,
-                    "summary.updated",
-                    &json!({
-                        "notebookId": nb_id.to_string(),
-                        "summary": ""
-                    }),
-                );
+                self.realtime
+                    .publish(
+                        owner_id,
+                        "summary.updated",
+                        &json!({
+                            "notebookId": nb_id.to_string(),
+                            "summary": ""
+                        }),
+                    )
+                    .await;
             }
             return;
         }
@@ -766,7 +773,9 @@ impl SourceJobService {
             && let Ok(Some(owner_id)) = self.find_source_owner(source_id).await
         {
             let payload = self.source_event_payload(job, SourceStatus::Failed).await;
-            self.sse.publish(owner_id, "source.updated", &payload);
+            self.realtime
+                .publish(owner_id, "source.updated", &payload)
+                .await;
         }
     }
 
@@ -797,6 +806,20 @@ impl SourceJobService {
             "summary": job.result.as_deref().unwrap_or(""),
             "error": job.error_message.as_deref().unwrap_or(""),
         })
+    }
+}
+
+pub(crate) fn is_retryable_job_error(err: &AppError) -> bool {
+    match err {
+        AppError::AiRetryable | AppError::Database(_) => true,
+        AppError::AiFatal(status) => matches!(
+            *status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::BAD_GATEWAY
+        ),
+        _ => false,
     }
 }
 

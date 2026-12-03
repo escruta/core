@@ -1,28 +1,59 @@
-use escruta_core::config::AppConfig;
+use escruta_core::config::{AppConfig, DEFAULT_DEV_INTERNAL_SECRET};
 use escruta_core::db;
-use escruta_core::metrics::init_metrics;
 use escruta_core::routes::build_router;
 use escruta_core::services::ai::OpenAiProvider;
-use escruta_core::services::email::SmtpEmailService;
+use escruta_core::services::email::CloudflareEmailService;
 use escruta_core::services::extractor::NativeContentExtractor;
+use escruta_core::services::queue::{
+    JobQueue, LocalChannelJobQueue, QueueJobKind, QueueJobMessage, WorkerJobQueue,
+};
+use escruta_core::services::realtime::{
+    LocalWsRealtimeHub, RealtimePublisher, WorkerRealtimePublisher,
+};
+use escruta_core::services::storage::{BlobStorage, MemoryBlobStorage, WorkerR2BlobStorage};
 use escruta_core::state::AppState;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv_override();
+    let mut config = AppConfig::from_env();
+    init_tracing(&config);
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // In local `cf dev` under Docker Desktop (Linux/macOS/Windows), `host.docker.internal`
+    // routes directly to host loopback (`127.0.0.1`), bypassing Docker Desktop's VM gateway
+    // mismatch with workerd's 172.17.0.1 egress listener. In production these env vars are unset.
+    if (!config.dev_host_bindings_url.is_empty() || !config.dev_host_db_url.is_empty())
+        && tokio::net::lookup_host("host.docker.internal:80")
+            .await
+            .is_ok()
+    {
+        if !config.dev_host_bindings_url.is_empty() {
+            config.bindings_url = config.dev_host_bindings_url.clone();
+        }
+        if !config.dev_host_db_url.is_empty() {
+            config.db_url = config.dev_host_db_url.clone();
+        }
+    }
 
-    let config = AppConfig::from_env();
-    let prometheus = init_metrics();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("migrate") {
+        let endpoint = config.surreal_endpoint()?;
+        tracing::info!(
+            "Running SurrealDB 4 migrations against {} (ns: {}, db: {})...",
+            endpoint,
+            config.db_namespace,
+            config.db_database
+        );
+        let database = db::connect(&config).await?;
+        db::run_migrations(&database).await?;
+        tracing::info!("SurrealDB 4 schema migrations completed");
+        return Ok(());
+    }
 
     let endpoint = config.surreal_endpoint()?;
     tracing::info!(
@@ -32,8 +63,10 @@ async fn main() -> anyhow::Result<()> {
         config.db_database
     );
     let database = db::connect(&config).await?;
-    db::run_migrations(&database).await?;
-    tracing::info!("SurrealDB 4 schema migrations verified");
+    if config.db_auto_migrate {
+        db::run_migrations(&database).await?;
+        tracing::info!("SurrealDB 4 schema migrations verified");
+    }
 
     let ai = Arc::new(OpenAiProvider::new(&config)?);
     tracing::info!(
@@ -42,45 +75,101 @@ async fn main() -> anyhow::Result<()> {
         config.ai_model
     );
     let extractor = Arc::new(NativeContentExtractor::new()?);
-    let email_sender = Arc::new(SmtpEmailService::new(&config));
+    let email_sender = Arc::new(CloudflareEmailService::new(&config)?);
+
+    struct RuntimeAdapters {
+        blob_storage: Arc<dyn BlobStorage>,
+        job_queue: Arc<dyn JobQueue>,
+        realtime_publisher: Arc<dyn RealtimePublisher>,
+        local_ws_hub: Option<LocalWsRealtimeHub>,
+        local_queue_rx: Option<mpsc::UnboundedReceiver<QueueJobMessage>>,
+    }
+
+    let adapters = if config.is_cloudflare_serverless() {
+        if config.internal_secret == DEFAULT_DEV_INTERNAL_SECRET {
+            tracing::warn!(
+                "ESCRUTA_INTERNAL_SECRET is using the default dev value; configure a strong secret via `cf workers secrets update ESCRUTA_INTERNAL_SECRET --worker escruta-core` in production"
+            );
+        }
+        tracing::info!(
+            "Running in Cloudflare Serverless mode (bindings gateway: {})",
+            config.bindings_url
+        );
+        RuntimeAdapters {
+            blob_storage: Arc::new(WorkerR2BlobStorage::new(&config)?),
+            job_queue: Arc::new(WorkerJobQueue::new(&config)?),
+            realtime_publisher: Arc::new(WorkerRealtimePublisher::new(&config)?),
+            local_ws_hub: None,
+            local_queue_rx: None,
+        }
+    } else {
+        tracing::info!(
+            "Running in standalone local-development mode (in-memory blob store, local job worker, Axum WebSocket hub)"
+        );
+        let (local_queue, rx) = LocalChannelJobQueue::channel();
+        let ws_hub = LocalWsRealtimeHub::new();
+        RuntimeAdapters {
+            blob_storage: Arc::new(MemoryBlobStorage::new()),
+            job_queue: Arc::new(local_queue),
+            realtime_publisher: Arc::new(ws_hub.clone()),
+            local_ws_hub: Some(ws_hub),
+            local_queue_rx: Some(rx),
+        }
+    };
 
     let port = config.port;
-    let heartbeat_ms = config.sse_heartbeat_ms;
     let state = AppState::build(
         config,
         database,
-        prometheus,
+        adapters.blob_storage,
+        adapters.job_queue,
+        adapters.realtime_publisher,
+        adapters.local_ws_hub,
         ai,
         extractor,
         email_sender,
     );
 
-    state.sse_notifications.spawn_live_listener();
-    state.sse_notifications.spawn_heartbeat_task(heartbeat_ms);
-    state.source_jobs.resume_pending_jobs().await;
+    if let Some(mut rx) = adapters.local_queue_rx {
+        let worker_state = state.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let s = worker_state.clone();
+                tokio::spawn(async move {
+                    match msg.kind {
+                        QueueJobKind::Source => {
+                            let _ = s.source_jobs.process_job(msg.job_id, true).await;
+                        }
+                        QueueJobKind::Tool => {
+                            let _ = s.tools_generation.process_job(msg.job_id, true).await;
+                        }
+                    }
+                });
+            }
+        });
+    }
 
-    let sse_for_shutdown = state.sse_notifications.clone();
+    let realtime_for_shutdown = state.realtime.clone();
     let app = build_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Escruta Core (Rust) listening on http://{}", addr);
+    tracing::info!("Escruta Core (Serverless) listening on http://{}", addr);
 
     let (graceful_tx, mut graceful_rx) = tokio::sync::watch::channel(false);
     let (force_tx, mut force_rx) = tokio::sync::watch::channel(false);
 
     tokio::spawn(async move {
         wait_for_signal().await;
-        tracing::info!("Shutdown signal received, closing SSE streams and draining connections...");
-        sse_for_shutdown.close_all();
+        tracing::info!("Shutdown signal received, draining in-flight requests...");
+        realtime_for_shutdown.close_all();
         let _ = graceful_tx.send(true);
 
-        // Allow a brief grace period for active requests, or exit immediately on a second signal.
         tokio::select! {
             _ = wait_for_signal() => {
                 tracing::warn!("Second shutdown signal received; forcing immediate exit");
             }
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                tracing::warn!("Graceful shutdown drain timed out after 10s; forcing exit");
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                tracing::warn!("Graceful shutdown drain timed out after 15s; forcing exit");
             }
         }
         let _ = force_tx.send(true);
@@ -105,6 +194,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn init_tracing(config: &AppConfig) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if config.log_format.eq_ignore_ascii_case("json") {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .with_current_span(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 }
 
 async fn wait_for_signal() {

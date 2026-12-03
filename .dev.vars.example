@@ -1,0 +1,18 @@
+# Cloudflare local development secrets (.dev.vars)
+# Copy to `.dev.vars` for `pnpm dev` (`cf dev`).
+# In production, set these using `cf workers secrets update <NAME> --worker escruta-core`
+# or pass `--secrets-file` to `cf deploy`.
+
+ESCRUTA_INTERNAL_SECRET=replace-with-a-random-32-byte-secret
+ESCRUTA_DB_URL=https://<instance-id>.surrealdb.earth
+ESCRUTA_DB_USER=root
+ESCRUTA_DB_PASSWORD=root
+# Or authenticate with a JWT token instead of user/password:
+# ESCRUTA_DB_TOKEN=
+
+ESCRUTA_AI_BASE_URL=https://api.openai.com/v1
+ESCRUTA_AI_API_KEY=sk-...
+ESCRUTA_AI_MODEL=gpt-4o-mini
+# Optional custom routing header for OpenAI-compatible providers:
+# ESCRUTA_AI_SESSION_HEADER=
+# ESCRUTA_AI_SESSION_ID=

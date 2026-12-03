@@ -1,37 +1,73 @@
 use crate::config::AppConfig;
+use crate::error::{AppError, AppResult};
+use crate::services::storage::INTERNAL_SECRET_HEADER;
 use async_trait::async_trait;
-use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use serde_json::json;
+use std::time::Duration;
 
 #[async_trait]
 pub trait EmailSender: Send + Sync {
-    async fn send_verification_code(&self, email: &str, code: &str);
+    async fn send_verification_code(&self, email: &str, code: &str) -> AppResult<()>;
 }
 
-pub struct SmtpEmailService {
-    mail_host: String,
-    mail_port: u16,
-    mail_username: String,
-    mail_password: String,
-    mail_auth: bool,
-    mail_starttls: bool,
+enum EmailTransport {
+    /// Sends via the Cloudflare Worker `BindingsGateway` (`POST http://bindings.internal/email/send`),
+    /// which invokes the native Cloudflare Email Service `send_email` binding (`env.EMAIL.send`).
+    WorkerBinding {
+        endpoint: String,
+        internal_secret: String,
+    },
+    /// Sends directly via the Cloudflare Email Service REST API
+    /// (`POST https://api.cloudflare.com/client/v4/accounts/{account_id}/email/sending/send`).
+    CloudflareRestApi {
+        endpoint: String,
+        api_token: String,
+    },
+    /// Local development mode: logs the OTP verification code without making network calls.
+    LogOnly,
+}
+
+/// Transactional email sender powered by **Cloudflare Email Service**.
+/// Strictly awaited inside the request lifecycle (no detached background tasks).
+pub struct CloudflareEmailService {
+    client: reqwest::Client,
+    transport: EmailTransport,
     mail_from: String,
     log_verification_code: bool,
 }
 
-impl SmtpEmailService {
-    pub fn new(config: &AppConfig) -> Self {
-        Self {
-            mail_host: config.mail_host.clone(),
-            mail_port: config.mail_port,
-            mail_username: config.mail_username.clone(),
-            mail_password: config.mail_password.clone(),
-            mail_auth: config.mail_smtp_auth,
-            mail_starttls: config.mail_smtp_starttls,
+impl CloudflareEmailService {
+    pub fn new(config: &AppConfig) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()?;
+
+        let transport = if !config.bindings_url.trim().is_empty() {
+            EmailTransport::WorkerBinding {
+                endpoint: format!("{}/email/send", config.bindings_url.trim_end_matches('/')),
+                internal_secret: config.internal_secret.clone(),
+            }
+        } else if !config.cf_account_id.trim().is_empty() && !config.cf_api_token.trim().is_empty()
+        {
+            EmailTransport::CloudflareRestApi {
+                endpoint: format!(
+                    "{}/accounts/{}/email/sending/send",
+                    config.cf_email_api_base_url.trim_end_matches('/'),
+                    config.cf_account_id.trim()
+                ),
+                api_token: config.cf_api_token.clone(),
+            }
+        } else {
+            EmailTransport::LogOnly
+        };
+
+        Ok(Self {
+            client,
+            transport,
             mail_from: config.mail_from.clone(),
             log_verification_code: config.mail_log_code,
-        }
+        })
     }
 
     fn log_code(&self, email: &str, code: &str) {
@@ -44,87 +80,99 @@ impl SmtpEmailService {
 }
 
 #[async_trait]
-impl EmailSender for SmtpEmailService {
-    async fn send_verification_code(&self, email: &str, code: &str) {
-        if self.mail_host.trim().is_empty() {
-            tracing::info!("SMTP is not configured; verification code generated for {}", email);
-            self.log_code(email, code);
-            return;
-        }
+impl EmailSender for CloudflareEmailService {
+    async fn send_verification_code(&self, email: &str, code: &str) -> AppResult<()> {
+        let subject = "Your Escruta verification code";
+        let text = format!(
+            "Your Escruta verification code is: {code}\n\nIt expires in 10 minutes."
+        );
+        let html = format!(
+            "<p>Your Escruta verification code is:</p><p style=\"font-size:24px;font-weight:700;letter-spacing:4px;\">{code}</p><p>It expires in 10 minutes.</p>"
+        );
 
-        if self.mail_auth
-            && (self.mail_username.trim().is_empty() || self.mail_password.trim().is_empty())
-        {
-            tracing::warn!(
-                "SMTP authentication is enabled but username/password are missing; verification email was not sent. Configure ESCRUTA_MAIL_USERNAME and ESCRUTA_MAIL_PASSWORD, or set ESCRUTA_MAIL_SMTP_AUTH=false."
-            );
-            self.log_code(email, code);
-            return;
-        }
-
-        let from: Mailbox = match self.mail_from.parse() {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("Invalid mail_from address '{}': {}", self.mail_from, e);
-                self.log_code(email, code);
-                return;
-            }
-        };
-        let to: Mailbox = match email.parse() {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("Invalid recipient address '{}': {}", email, e);
-                return;
-            }
-        };
-
-        let message = match Message::builder()
-            .from(from)
-            .to(to)
-            .subject("Your Escruta verification code")
-            .body(format!(
-                "Your Escruta verification code is: {code}\n\nIt expires in 10 minutes."
-            )) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("Failed to build verification email for {}: {}", email, e);
-                return;
-            }
-        };
-
-        let host = self.mail_host.clone();
-        let port = self.mail_port;
-        let auth = self.mail_auth;
-        let starttls = self.mail_starttls;
-        let username = self.mail_username.clone();
-        let password = self.mail_password.clone();
-        let recipient = email.to_string();
-
-        // SMTP can be slow; do not make the authentication request wait for it.
-        tokio::spawn(async move {
-            let builder = if starttls {
-                match AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host) {
-                    Ok(b) => b.port(port),
-                    Err(e) => {
-                        tracing::warn!("Could not create STARTTLS SMTP transport: {}", e);
-                        return;
-                    }
-                }
-            } else {
-                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host).port(port)
-            };
-
-            let mailer = if auth {
-                builder
-                    .credentials(Credentials::new(username, password))
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            if let Err(e) = mailer.send(message).await {
-                tracing::warn!("Could not send verification email to {}: {}", recipient, e);
-            }
+        let payload = json!({
+            "to": email,
+            "from": self.mail_from,
+            "subject": subject,
+            "text": text,
+            "html": html,
         });
+
+        match &self.transport {
+            EmailTransport::LogOnly => {
+                tracing::info!(
+                    "Cloudflare Email Service is not configured; verification code generated for {}",
+                    email
+                );
+                self.log_code(email, code);
+                Ok(())
+            }
+            EmailTransport::WorkerBinding {
+                endpoint,
+                internal_secret,
+            } => {
+                let resp = self
+                    .client
+                    .post(endpoint)
+                    .header(INTERNAL_SECRET_HEADER, internal_secret)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        AppError::Internal(anyhow::anyhow!(
+                            "Cloudflare Email Service binding request failed for {email}: {e}"
+                        ))
+                    })?;
+
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    tracing::error!(
+                        "Cloudflare Email Service binding rejected email to {} (HTTP {}): {}",
+                        email,
+                        status,
+                        body
+                    );
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "Failed to send verification email via Cloudflare Email Service (HTTP {status})"
+                    )));
+                }
+
+                Ok(())
+            }
+            EmailTransport::CloudflareRestApi {
+                endpoint,
+                api_token,
+            } => {
+                let resp = self
+                    .client
+                    .post(endpoint)
+                    .bearer_auth(api_token)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        AppError::Internal(anyhow::anyhow!(
+                            "Cloudflare Email Service REST API request failed for {email}: {e}"
+                        ))
+                    })?;
+
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    tracing::error!(
+                        "Cloudflare Email Service REST API rejected email to {} (HTTP {}): {}",
+                        email,
+                        status,
+                        body
+                    );
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "Failed to send verification email via Cloudflare Email Service REST API (HTTP {status})"
+                    )));
+                }
+
+                Ok(())
+            }
+        }
     }
 }

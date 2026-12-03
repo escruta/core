@@ -4,8 +4,7 @@ use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use escruta_core::config::AppConfig;
 use escruta_core::db;
-use escruta_core::error::AppResult;
-use escruta_core::metrics::init_metrics;
+use escruta_core::error::{AppError, AppResult};
 use escruta_core::models::{
     DetailLevel, Difficulty, ExtractorResponse, Flashcard, FlashcardsResponse, GenerationOptions,
     JobType, MindMapBranch, MindMapResponse, Question, QuestionnaireResponse, StudyGuideResponse,
@@ -17,12 +16,14 @@ use escruta_core::services::ai::{
 };
 use escruta_core::services::email::EmailSender;
 use escruta_core::services::extractor::ContentExtractor;
+use escruta_core::services::queue::{JobQueue, QueueJobKind, QueueJobMessage};
+use escruta_core::services::realtime::{LocalWsRealtimeHub, RealtimePublisher};
+use escruta_core::services::storage::{MemoryBlobStorage, INTERNAL_SECRET_HEADER};
 use escruta_core::state::AppState;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -44,10 +45,11 @@ impl MockEmailSender {
 
 #[async_trait]
 impl EmailSender for MockEmailSender {
-    async fn send_verification_code(&self, email: &str, code: &str) {
+    async fn send_verification_code(&self, email: &str, code: &str) -> AppResult<()> {
         self.codes
             .lock()
             .insert(email.to_lowercase(), code.to_string());
+        Ok(())
     }
 }
 
@@ -58,7 +60,7 @@ struct MockContentExtractor {
 
 #[async_trait]
 impl ContentExtractor for MockContentExtractor {
-    async fn extract_file(&self, _file_path: &Path, filename: &str) -> AppResult<ExtractorResponse> {
+    async fn extract_bytes(&self, _bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse> {
         Ok(self
             .extract_responses
             .lock()
@@ -86,6 +88,7 @@ impl ContentExtractor for MockContentExtractor {
 enum ScriptedStep {
     Complete(AiCompletionResponse),
     Stream(Vec<AiStreamChunk>),
+    Error(AppError),
 }
 
 #[derive(Default)]
@@ -101,6 +104,10 @@ impl MockAiProvider {
 
     fn push_stream(&self, chunks: Vec<AiStreamChunk>) {
         self.queue.lock().push_back(ScriptedStep::Stream(chunks));
+    }
+
+    fn push_error(&self, err: AppError) {
+        self.queue.lock().push_back(ScriptedStep::Error(err));
     }
 
     fn clear(&self) {
@@ -120,6 +127,7 @@ impl AiProvider for MockAiProvider {
         let next = self.queue.lock().pop_front();
         match next {
             Some(ScriptedStep::Complete(resp)) => Ok(resp),
+            Some(ScriptedStep::Error(err)) => Err(err),
             _ => Ok(AiCompletionResponse {
                 content: "Default mock reply".to_string(),
                 reasoning_content: None,
@@ -153,12 +161,77 @@ impl AiProvider for MockAiProvider {
                 }
                 let _ = tx.send(Ok(AiStreamChunk::Done));
             }
+            Some(ScriptedStep::Error(err)) => {
+                return Err(err);
+            }
             None => {
                 let _ = tx.send(Ok(AiStreamChunk::Content("Default streamed reply".to_string())));
                 let _ = tx.send(Ok(AiStreamChunk::Done));
             }
         }
         Ok(rx)
+    }
+}
+
+#[derive(Default)]
+struct RecordingRealtimePublisher {
+    events: Mutex<Vec<(Uuid, String, Value)>>,
+    hub: LocalWsRealtimeHub,
+}
+
+impl RecordingRealtimePublisher {
+    fn events(&self) -> Vec<(Uuid, String, Value)> {
+        self.events.lock().clone()
+    }
+}
+
+#[async_trait]
+impl RealtimePublisher for RecordingRealtimePublisher {
+    async fn publish(&self, user_id: Uuid, event_name: &str, data: Value) {
+        self.events
+            .lock()
+            .push((user_id, event_name.to_string(), data.clone()));
+        self.hub.publish(user_id, event_name, data).await;
+    }
+}
+
+struct RecordingJobQueue {
+    tx: Option<mpsc::UnboundedSender<QueueJobMessage>>,
+    recorded: Mutex<Vec<QueueJobMessage>>,
+}
+
+impl RecordingJobQueue {
+    fn manual() -> Self {
+        Self {
+            tx: None,
+            recorded: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn auto_dispatch() -> (Self, mpsc::UnboundedReceiver<QueueJobMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                tx: Some(tx),
+                recorded: Mutex::new(Vec::new()),
+            },
+            rx,
+        )
+    }
+
+    fn take_messages(&self) -> Vec<QueueJobMessage> {
+        std::mem::take(&mut *self.recorded.lock())
+    }
+}
+
+#[async_trait]
+impl JobQueue for RecordingJobQueue {
+    async fn enqueue(&self, message: QueueJobMessage) -> AppResult<()> {
+        self.recorded.lock().push(message.clone());
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(message);
+        }
+        Ok(())
     }
 }
 
@@ -170,13 +243,24 @@ struct TestEnv {
     email: Arc<MockEmailSender>,
     ai: Arc<MockAiProvider>,
     extractor: Arc<MockContentExtractor>,
+    blobs: Arc<MemoryBlobStorage>,
+    queue: Arc<RecordingJobQueue>,
+    realtime: Arc<RecordingRealtimePublisher>,
 }
 
 async fn setup_test_env() -> TestEnv {
-    setup_test_env_with_rate_limit(false).await
+    setup_test_env_inner(false, true).await
 }
 
 async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
+    setup_test_env_inner(rate_limit_enabled, true).await
+}
+
+async fn setup_test_env_manual_queue() -> TestEnv {
+    setup_test_env_inner(false, false).await
+}
+
+async fn setup_test_env_inner(rate_limit_enabled: bool, auto_consume_queue: bool) -> TestEnv {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -203,10 +287,10 @@ async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
     config.db_password =
         std::env::var("ESCRUTA_TEST_DB_PASSWORD").unwrap_or_else(|_| "root".to_string());
     config.db_token = std::env::var("ESCRUTA_TEST_DB_TOKEN").unwrap_or_default();
+    config.internal_secret = "test-internal-secret".to_string();
     config.rate_limit_enabled = rate_limit_enabled;
     config.rate_limit_auth = 2;
     config.rate_limit_window_seconds = 60;
-    config.uploads_dir = std::env::temp_dir().join("escruta-rust-test-uploads");
 
     let database = db::connect(&config)
         .await
@@ -219,17 +303,52 @@ async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
     let ai = Arc::new(MockAiProvider::default());
     let extractor = Arc::new(MockContentExtractor::default());
     let email = Arc::new(MockEmailSender::default());
-    let prometheus = init_metrics();
+    let blobs = Arc::new(MemoryBlobStorage::new());
+    let realtime = Arc::new(RecordingRealtimePublisher::default());
+
+    let (queue, maybe_rx) = if auto_consume_queue {
+        let (q, rx) = RecordingJobQueue::auto_dispatch();
+        (Arc::new(q), Some(rx))
+    } else {
+        (Arc::new(RecordingJobQueue::manual()), None)
+    };
 
     let state = AppState::build(
-        config,
+        config.clone(),
         database,
-        prometheus,
+        blobs.clone(),
+        queue.clone(),
+        realtime.clone(),
+        Some(realtime.hub.clone()),
         ai.clone(),
         extractor.clone(),
         email.clone(),
     );
     let app = build_router(state.clone());
+
+    if let Some(mut rx) = maybe_rx {
+        let worker_app = app.clone();
+        let secret = config.internal_secret.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let app_clone = worker_app.clone();
+                let secret_clone = secret.clone();
+                tokio::spawn(async move {
+                    let uri = match msg.kind {
+                        QueueJobKind::Source => format!("/internal/jobs/source/{}", msg.job_id),
+                        QueueJobKind::Tool => format!("/internal/jobs/tool/{}", msg.job_id),
+                    };
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(INTERNAL_SECRET_HEADER, secret_clone)
+                        .body(Body::empty())
+                        .unwrap();
+                    let _ = app_clone.oneshot(req).await;
+                });
+            }
+        });
+    }
 
     TestEnv {
         app,
@@ -237,6 +356,9 @@ async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
         email,
         ai,
         extractor,
+        blobs,
+        queue,
+        realtime,
     }
 }
 
@@ -1331,25 +1453,20 @@ async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
     let env = setup_test_env().await;
     let (_, token) = register_user(&env, "Full Coverage User").await;
 
-    // 1. Actuator protected endpoints require auth
-    let (status, _) = send_json(&env.app, Method::GET, "/actuator/prometheus", None, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    let (status, body) = send_json(
-        &env.app,
-        Method::GET,
-        "/actuator/prometheus",
-        Some(&token),
-        None,
-    )
-    .await;
+    // 1. Actuator endpoints
+    let (status, body) = send_json(&env.app, Method::GET, "/actuator/health/liveness", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("http_server_requests_total"));
+    assert!(body.contains("UP"));
+
+    let (status, body) = send_json(&env.app, Method::GET, "/actuator/health/readiness", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("UP"));
 
     let (status, body) =
         send_json(&env.app, Method::GET, "/actuator/info", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Escruta Core"));
+    assert!(body.contains("serverless"));
 
     // 2. Notebooks pagination, search, sort, update, delete
     let (_, b1) = send_json(
@@ -1840,38 +1957,83 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].text.contains("SurrealDB Earth"));
 
-    // 4. Cross-instance LIVE SELECT SSE fan-out delivers events across two SseNotificationService nodes
-    if env.state.config.supports_live_queries() {
-        use escruta_core::services::sse_notifications::SseNotificationService;
-        use axum::response::IntoResponse;
+    // 4. WebSocket realtime ticket issuance & HMAC-SHA256 verification
+    let (status, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/notifications/ticket",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let node_b = SseNotificationService::new(env.state.db.clone(), true);
-        node_b.spawn_live_listener();
-        // Give LIVE SELECT subscription a moment to register
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    let (status, ticket_body) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/notifications/ticket",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket_json: Value = serde_json::from_str(&ticket_body).unwrap();
+    let ticket = ticket_json["ticket"].as_str().unwrap();
+    assert_eq!(ticket_json["wsPath"], "/api/notifications/ws");
+    let verified_uid = env
+        .state
+        .realtime
+        .verify_ws_ticket(ticket)
+        .expect("ticket should verify cleanly");
 
-        let target_user = Uuid::new_v4();
-        let sse_resp = node_b.register(target_user).into_response();
-        let mut body_stream = sse_resp.into_body();
+    let (_, me_body) = send_json(&env.app, Method::GET, "/users/me", Some(&token), None).await;
+    let me_uid = Uuid::parse_str(serde_json::from_str::<Value>(&me_body).unwrap()["id"].as_str().unwrap()).unwrap();
+    assert_eq!(verified_uid, me_uid);
 
-        env.state.sse_notifications.publish(
-            target_user,
-            "source.updated",
-            &json!({ "status": "READY" }),
-        );
+    // Verify realtime events were published during source extraction
+    let published = env.realtime.events();
+    assert!(
+        published
+            .iter()
+            .any(|(uid, ev, data)| *uid == me_uid && ev == "source.updated" && data["status"] == "READY"),
+        "expected source.updated READY event to be published via RealtimePublisher"
+    );
 
-        let frame = tokio::time::timeout(Duration::from_secs(5), body_stream.frame())
-            .await
-            .expect("timed out waiting for LIVE SELECT SSE event")
-            .expect("stream ended")
-            .expect("frame error");
-        let text = String::from_utf8_lossy(frame.data_ref().unwrap()).to_string();
-        assert!(text.contains("event:source.updated"));
-        assert!(text.contains("\"READY\""));
-        node_b.close_all();
-    }
+    // 5. DB-backed example questions cache (survives stateless invocations & evicts on source change)
+    env.ai.clear();
+    env.ai.push_complete(AiCompletionResponse {
+        content: json!({
+            "questions": ["How does SurrealDB Earth scale?", "Why use BM25?", "What are transactional cells?"]
+        })
+        .to_string(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    });
+    let (status, eq1) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/example-questions"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(env.ai.take_prompts().len(), 1);
 
-    // 5. Diamond cascade delete on user removes notebook, sources, chunks, and tokens cleanly
+    // Second call hits SurrealDB cache without invoking AI
+    let (status, eq2) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/example-questions"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(eq1, eq2);
+    assert!(env.ai.take_prompts().is_empty());
+
+    // 6. Diamond cascade delete on user removes notebook, sources, chunks, and tokens cleanly
     let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
@@ -1886,6 +2048,203 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
         .unwrap();
     let chunks: Vec<surrealdb::types::Value> = remaining.take(0).unwrap();
     assert!(chunks.is_empty(), "chunks should cascade-delete with user");
+}
+
+#[tokio::test]
+async fn serverless_r2_queue_internal_worker_auth_and_retries() {
+    let env = setup_test_env_manual_queue().await;
+    let (_, token) = register_user(&env, "Serverless Queue Tester").await;
+
+    let (status, nbody) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Cloudflare Serverless Notebook" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let nb_id = serde_json::from_str::<Value>(&nbody).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Multipart upload writes object to BlobStorage (R2) and enqueues a Source job (does NOT run inline)
+    let boundary = "----ServerlessR2Boundary";
+    let multipart_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+         Cloudflare Notes\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"cf.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\n\
+         Cloudflare Queues and R2 decouple background jobs from HTTP requests.\r\n\
+         --{boundary}--\r\n"
+    );
+    let upload_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/notebooks/{nb_id}/sources/upload"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(multipart_body))
+        .unwrap();
+    let upload_resp = env.app.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_bytes = upload_resp.into_body().collect().await.unwrap().to_bytes();
+    let source_id = serde_json::from_slice::<Value>(&upload_bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Blob exists in R2 storage and job is queued without having run yet
+    assert_eq!(env.blobs.len(), 1, "uploaded file must be stored in BlobStorage (R2)");
+    let queued = env.queue.take_messages();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].kind, QueueJobKind::Source);
+    let extract_job_id = queued[0].job_id;
+
+    let (_, pending_body) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/sources/{source_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&pending_body).unwrap()["status"],
+        "PENDING"
+    );
+
+    // 2. Internal job endpoint rejects missing or wrong secret with 401
+    let unauth_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{extract_job_id}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(unauth_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let wrong_secret_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{extract_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, "wrong-secret")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(wrong_secret_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. Valid internal worker invocation processes job, sets source READY, and deletes R2 blob
+    let valid_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{extract_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "1")
+        .header("x-escruta-job-max-attempts", "3")
+        .body(Body::empty())
+        .unwrap();
+    let worker_resp = env.app.clone().oneshot(valid_req).await.unwrap();
+    assert_eq!(worker_resp.status(), StatusCode::OK);
+    assert!(
+        env.blobs.is_empty(),
+        "temporary R2 blob must be deleted after extraction completes"
+    );
+
+    let (_, ready_body) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/sources/{source_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&ready_body).unwrap()["status"],
+        "READY"
+    );
+
+    // 4. Retryable AI error on attempt 1/3 returns 503 and keeps job PENDING; attempt 3/3 marks FAILED and returns 200 ACK
+    let (status, gen_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/tools/generate"),
+        Some(&token),
+        Some(json!({ "type": "FLASHCARDS" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let tool_job_id = serde_json::from_str::<Value>(&gen_body).unwrap()["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tool_msgs = env.queue.take_messages();
+    assert_eq!(tool_msgs.len(), 1);
+    assert_eq!(tool_msgs[0].kind, QueueJobKind::Tool);
+
+    // Attempt 1/3 hits 429 retryable AI error -> 503 Service Unavailable (Queue retries)
+    env.ai.clear();
+    env.ai.push_error(AppError::AiRetryable);
+    let retry_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/tool/{tool_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "1")
+        .header("x-escruta-job-max-attempts", "3")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(retry_req).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let (_, job_after_retry) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/tools/jobs/{tool_job_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&job_after_retry).unwrap()["status"],
+        "PENDING"
+    );
+
+    // Attempt 3/3 (final attempt) hits retryable error -> marks FAILED and returns 200 ACK
+    env.ai.push_error(AppError::AiRetryable);
+    let final_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/tool/{tool_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "3")
+        .header("x-escruta-job-max-attempts", "3")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(final_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let (_, job_after_final) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/tools/jobs/{tool_job_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&job_after_final).unwrap()["status"],
+        "FAILED"
+    );
 }
 
 async fn await_tool_job(env: &TestEnv, token: &str, nb_id: &str, job_id: &str) {

@@ -2,7 +2,7 @@
 name = "escruta-core"
 version = "0.1.0"
 edition = "2024"
-description = "Core backend engine for the Escruta research assistant platform"
+description = "Serverless core backend engine for the Escruta research assistant platform"
 
 [features]
 default = []
@@ -10,26 +10,22 @@ embedded = ["surrealdb/kv-mem"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["multipart", "macros", "tokio"] }
+axum = { version = "0.8", features = ["multipart", "macros", "tokio", "ws"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = [
-    "compression-gzip",
-    "trace",
-    "limit",
-] }
+tower-http = { version = "0.6", features = ["compression-gzip", "trace", "limit"] }
 surrealdb = { version = "4.0.1", default-features = false, features = [
-    "protocol-ws",
-    "protocol-http",
-    "rustls",
-    "regex-unicode",
+  "protocol-ws",
+  "protocol-http",
+  "rustls",
+  "regex-unicode",
 ] }
 reqwest = { version = "0.12", default-features = false, features = [
-    "json",
-    "stream",
-    "gzip",
-    "brotli",
-    "deflate",
-    "rustls-tls",
+  "json",
+  "stream",
+  "gzip",
+  "brotli",
+  "deflate",
+  "rustls-tls",
 ] }
 pdf_oxide = "0.3"
 office_oxide = "0.1"
@@ -42,25 +38,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
-moka = { version = "0.12", features = ["future"] }
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
 rand = "0.9"
-lettre = { version = "0.11", default-features = false, features = [
-    "tokio1",
-    "tokio1-rustls-tls",
-    "smtp-transport",
-    "builder",
-] }
 bigdecimal = "0.4"
 num-traits = "0.2"
 regex = "1"
 url = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.16", default-features = false }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 futures = "0.3"
 tokio-stream = "0.1"
 async-trait = "0.1"

@@ -9,27 +9,29 @@ use crate::services::example_questions::ExampleQuestionService;
 use crate::services::extractor::ContentExtractor;
 use crate::services::learning_memory::LearningMemoryService;
 use crate::services::notebook_context::NotebookContextService;
+use crate::services::queue::JobQueue;
 use crate::services::rate_limit::RateLimitService;
+use crate::services::realtime::{LocalWsRealtimeHub, RealtimePublisher, RealtimeService};
 use crate::services::retrieval::RetrievalService;
 use crate::services::source_jobs::SourceJobService;
-use crate::services::sse_notifications::SseNotificationService;
+use crate::services::storage::BlobStorage;
 use crate::services::token::TokenService;
 use crate::services::tools_generation::ToolsGenerationService;
-use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Db,
-    pub prometheus: PrometheusHandle,
+    pub blob_storage: Arc<dyn BlobStorage>,
+    pub job_queue: Arc<dyn JobQueue>,
     pub ai: Arc<dyn AiProvider>,
     pub extractor: Arc<dyn ContentExtractor>,
     pub email_sender: Arc<dyn EmailSender>,
     pub token_service: TokenService,
     pub rate_limit: RateLimitService,
     pub auth_code: AuthCodeService,
-    pub sse_notifications: SseNotificationService,
+    pub realtime: RealtimeService,
     pub chunk_indexing: ChunkIndexingService,
     pub retrieval: RetrievalService,
     pub notebook_context: NotebookContextService,
@@ -41,10 +43,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         config: AppConfig,
         db: Db,
-        prometheus: PrometheusHandle,
+        blob_storage: Arc<dyn BlobStorage>,
+        job_queue: Arc<dyn JobQueue>,
+        realtime_publisher: Arc<dyn RealtimePublisher>,
+        local_ws_hub: Option<LocalWsRealtimeHub>,
         ai: Arc<dyn AiProvider>,
         extractor: Arc<dyn ContentExtractor>,
         email_sender: Arc<dyn EmailSender>,
@@ -58,46 +64,47 @@ impl AppState {
             rate_limit.clone(),
             &config,
         );
-        let sse_notifications =
-            SseNotificationService::new(db.clone(), config.supports_live_queries());
+        let realtime = RealtimeService::new(realtime_publisher, local_ws_hub, &config);
         let chunk_indexing = ChunkIndexingService::new(db.clone());
         let retrieval = RetrievalService::new(db.clone());
         let notebook_context = NotebookContextService::new(db.clone(), retrieval.clone());
         let example_questions =
             ExampleQuestionService::new(notebook_context.clone(), ai.clone());
-        let learning_memory =
-            LearningMemoryService::new(db.clone(), sse_notifications.clone());
+        let learning_memory = LearningMemoryService::new(db.clone(), realtime.clone());
         let chat_messages = ChatMessageService::new(db.clone());
         let source_jobs = SourceJobService::new(
             db.clone(),
+            blob_storage.clone(),
+            job_queue.clone(),
             extractor.clone(),
             chunk_indexing.clone(),
             notebook_context.clone(),
             ai.clone(),
-            sse_notifications.clone(),
+            realtime.clone(),
             &config,
         );
         let tools_generation = ToolsGenerationService::new(
             db.clone(),
+            job_queue.clone(),
             retrieval.clone(),
             notebook_context.clone(),
             learning_memory.clone(),
-            sse_notifications.clone(),
+            realtime.clone(),
             ai.clone(),
-            &config,
         );
 
         Self {
             config: Arc::new(config),
             db,
-            prometheus,
+            blob_storage,
+            job_queue,
             ai,
             extractor,
             email_sender,
             token_service,
             rate_limit,
             auth_code,
-            sse_notifications,
+            realtime,
             chunk_indexing,
             retrieval,
             notebook_context,

@@ -1,4 +1,3 @@
-use crate::config::AppConfig;
 use crate::db::{record_id_to_uuid, rid, take_count, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -11,23 +10,26 @@ use crate::services::ai::{complete_structured, AiProvider};
 use crate::services::is_user_notebook_owner;
 use crate::services::learning_memory::LearningMemoryService;
 use crate::services::notebook_context::{NotebookContextService, DEFAULT_QUERY};
+use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
+use crate::services::realtime::RealtimeService;
 use crate::services::retrieval::RetrievalService;
-use crate::services::sse_notifications::SseNotificationService;
+use crate::services::source_jobs::is_retryable_job_error;
 use crate::services::touch_notebook_last_activity;
 use axum::http::StatusCode;
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use regex::Regex;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use surrealdb::types::RecordId;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const MAX_ACTIVE_JOBS_PER_NOTEBOOK: i64 = 8;
 const MAX_CONTEXT_CHARS: usize = 60_000;
+const STALE_JOB_MINUTES: i64 = 15;
 
-static SURROUNDING_QUOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["']|["']$"#).unwrap());
+static SURROUNDING_QUOTES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^["']|["']$"#).unwrap());
 static MULTI_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 
 const STUDY_GUIDE_SCHEMA: &str = r#"{
@@ -75,33 +77,33 @@ struct GeneratedArtifact {
 #[derive(Clone)]
 pub struct ToolsGenerationService {
     db: Db,
+    job_queue: Arc<dyn JobQueue>,
     retrieval: RetrievalService,
     notebook_context: NotebookContextService,
     learning_memory: LearningMemoryService,
-    sse: SseNotificationService,
+    realtime: RealtimeService,
     ai: Arc<dyn AiProvider>,
-    job_slots: Arc<Semaphore>,
 }
 
 impl ToolsGenerationService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Db,
+        job_queue: Arc<dyn JobQueue>,
         retrieval: RetrievalService,
         notebook_context: NotebookContextService,
         learning_memory: LearningMemoryService,
-        sse: SseNotificationService,
+        realtime: RealtimeService,
         ai: Arc<dyn AiProvider>,
-        config: &AppConfig,
     ) -> Self {
         Self {
             db,
+            job_queue,
             retrieval,
             notebook_context,
             learning_memory,
-            sse,
+            realtime,
             ai,
-            job_slots: Arc::new(Semaphore::new(config.jobs_max_concurrency.max(1))),
         }
     }
 
@@ -205,8 +207,13 @@ impl ToolsGenerationService {
             .transpose()?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to load created job")))?;
 
-        self.publish_event(&saved, user_id, notebook_id);
-        self.dispatch(job_id);
+        self.publish_event(&saved, user_id, notebook_id).await;
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Tool,
+                job_id,
+            })
+            .await?;
         Ok(saved)
     }
 
@@ -274,8 +281,13 @@ impl ToolsGenerationService {
             .transpose()?
             .ok_or_else(|| AppError::status(StatusCode::NOT_FOUND, "Generation job not found"))?;
 
-        self.publish_event(&saved, user_id, notebook_id);
-        self.dispatch(job_id);
+        self.publish_event(&saved, user_id, notebook_id).await;
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Tool,
+                job_id,
+            })
+            .await?;
         Ok(saved)
     }
 
@@ -318,7 +330,7 @@ impl ToolsGenerationService {
             .map(GenerationJobRow::try_from)
             .transpose()?;
         if let Some(ref s) = saved {
-            self.publish_event(s, user_id, notebook_id);
+            self.publish_event(s, user_id, notebook_id).await;
         }
         Ok(saved)
     }
@@ -339,7 +351,8 @@ impl ToolsGenerationService {
             .check()?;
 
         let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
-        self.publish_deleted_event(job_id, &job.r#type, user_id, notebook_id);
+        self.publish_deleted_event(job_id, &job.r#type, user_id, notebook_id)
+            .await;
         Ok(true)
     }
 
@@ -478,47 +491,45 @@ impl ToolsGenerationService {
         GenerationJobResponse::from_row(job, deserialize_options(job.options.as_deref()))
     }
 
-    pub fn dispatch(&self, job_id: Uuid) {
-        let service = self.clone();
-        tokio::spawn(async move {
-            service.process_job(job_id).await;
-        });
-    }
-
-    pub async fn process_job(&self, job_id: Uuid) {
-        let Ok(_permit) = self.job_slots.clone().acquire_owned().await else {
-            return;
-        };
-
-        let claimed: Option<GenerationJobRow> = match self
+    /// Executes a single queued tool generation job idempotently.
+    /// Invoked by `POST /internal/jobs/tool/{jobId}` from the Cloudflare Queue consumer.
+    pub async fn process_job(&self, job_id: Uuid, is_final_attempt: bool) -> JobExecutionOutcome {
+        let stale_before = Utc::now() - ChronoDuration::minutes(STALE_JOB_MINUTES);
+        let claim_res = self
             .db
             .query(
                 r#"
                 UPDATE ONLY $id
                 SET status = 'PROCESSING', updated_at = time::now()
                 WHERE status = 'PENDING'
+                   OR (status = 'PROCESSING' AND updated_at < $stale_before)
                 RETURN AFTER
                 "#,
             )
             .bind(("id", rid("generation_jobs", job_id)))
+            .bind(("stale_before", stale_before))
             .await
-            .and_then(|r| r.check())
-        {
+            .and_then(|r| r.check());
+
+        let claimed: Option<GenerationJobRow> = match claim_res {
             Ok(mut res) => res
                 .take::<Option<DbGenerationJob>>(0)
                 .ok()
                 .flatten()
                 .and_then(|r| GenerationJobRow::try_from(r).ok()),
-            Err(_) => None,
+            Err(err) => {
+                tracing::warn!("Transient DB error claiming tool job {}: {}", job_id, err);
+                return JobExecutionOutcome::Retry(err.to_string());
+            }
         };
 
         let Some(mut job) = claimed else {
-            return;
+            return JobExecutionOutcome::Ack;
         };
 
         let user_id = job.user_id;
         let notebook_id = job.notebook_id;
-        self.publish_event(&job, user_id, notebook_id);
+        self.publish_event(&job, user_id, notebook_id).await;
 
         match self.generate_content(&job, notebook_id).await {
             Ok(artifact) => {
@@ -564,6 +575,27 @@ impl ToolsGenerationService {
                 job.error_message = None;
                 job.completed_at = Some(now);
                 job.updated_at = Some(now);
+
+                let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
+                self.publish_event(&job, user_id, notebook_id).await;
+                JobExecutionOutcome::Ack
+            }
+            Err(err) if !is_final_attempt && is_retryable_job_error(&err) => {
+                let msg = err.to_string();
+                tracing::warn!(
+                    "Retryable error in tool job {} ({}): {}; requeuing",
+                    job_id,
+                    job.r#type,
+                    msg
+                );
+                let _ = self
+                    .db
+                    .query(
+                        "UPDATE $id SET status = 'PENDING', updated_at = time::now() RETURN NONE",
+                    )
+                    .bind(("id", rid("generation_jobs", job.id)))
+                    .await;
+                JobExecutionOutcome::Retry(msg)
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -572,7 +604,12 @@ impl ToolsGenerationService {
                 } else {
                     msg
                 };
-                tracing::error!("Tool generation job {} ({}) failed: {}", job_id, job.r#type, msg);
+                tracing::error!(
+                    "Tool generation job {} ({}) failed: {}",
+                    job_id,
+                    job.r#type,
+                    msg
+                );
 
                 let now = Utc::now();
                 let _ = self
@@ -597,11 +634,12 @@ impl ToolsGenerationService {
                 job.error_message = Some(msg);
                 job.completed_at = Some(now);
                 job.updated_at = Some(now);
+
+                let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
+                self.publish_event(&job, user_id, notebook_id).await;
+                JobExecutionOutcome::Ack
             }
         }
-
-        let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
-        self.publish_event(&job, user_id, notebook_id);
     }
 
     async fn generate_content(
@@ -1158,7 +1196,7 @@ METRICS & CUSTOMIZATION:
             .collect()
     }
 
-    fn publish_event(&self, job: &GenerationJobRow, user_id: Uuid, notebook_id: Uuid) {
+    async fn publish_event(&self, job: &GenerationJobRow, user_id: Uuid, notebook_id: Uuid) {
         let payload = json!({
             "notebookId": notebook_id.to_string(),
             "jobId": job.id.to_string(),
@@ -1172,10 +1210,12 @@ METRICS & CUSTOMIZATION:
             "updatedAt": job.updated_at.map(|t| t.to_rfc3339()),
             "completedAt": job.completed_at.map(|t| t.to_rfc3339()),
         });
-        self.sse.publish(user_id, "tool.updated", &payload);
+        self.realtime
+            .publish(user_id, "tool.updated", &payload)
+            .await;
     }
 
-    fn publish_deleted_event(
+    async fn publish_deleted_event(
         &self,
         job_id: Uuid,
         job_type: &str,
@@ -1187,7 +1227,9 @@ METRICS & CUSTOMIZATION:
             "jobId": job_id.to_string(),
             "type": job_type,
         });
-        self.sse.publish(user_id, "tool.deleted", &payload);
+        self.realtime
+            .publish(user_id, "tool.deleted", &payload)
+            .await;
     }
 }
 
@@ -1199,7 +1241,11 @@ pub fn deserialize_options(json: Option<&str>) -> Option<GenerationOptions> {
     serde_json::from_str::<GenerationOptions>(s).ok()
 }
 
-fn trim_branch_depth(branch: MindMapBranch, current_depth: usize, max_depth: usize) -> MindMapBranch {
+fn trim_branch_depth(
+    branch: MindMapBranch,
+    current_depth: usize,
+    max_depth: usize,
+) -> MindMapBranch {
     if branch.children.is_empty() || current_depth >= max_depth {
         return MindMapBranch {
             label: branch.label,

@@ -1,35 +1,29 @@
 use crate::config::AppConfig;
-use crate::db::{record_id_to_string, rid, rid_str, Db};
+use crate::db::{rid, rid_str, Db};
 use crate::models::{AccessTokenRecord, DbAccessToken};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
-use moka::future::Cache;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_USER_AGENT_LENGTH: usize = 500;
 
+/// Fully stateless SurrealDB-backed access token & session service.
+/// Every validation hits SurrealDB directly so revocations take effect immediately
+/// across all stateless serverless container instances.
 #[derive(Clone)]
 pub struct TokenService {
     db: Db,
     session_expiration_seconds: u64,
-    validation_cache: Cache<String, AccessTokenRecord>,
 }
 
 impl TokenService {
     pub fn new(db: Db, config: &AppConfig) -> Self {
-        let validation_cache = Cache::builder()
-            .max_capacity(20_000)
-            .time_to_live(Duration::from_secs(3))
-            .build();
-
         Self {
             db,
             session_expiration_seconds: config.session_expiration_seconds,
-            validation_cache,
         }
     }
 
@@ -91,10 +85,6 @@ impl TokenService {
         let hashed_token = hash_sha256_hex(raw_token);
         let now = Utc::now();
 
-        if let Some(cached) = self.validation_cache.get(&hashed_token).await {
-            return (cached.expires_at > now).then_some(cached);
-        }
-
         let token_rid = rid_str("access_tokens", &hashed_token);
         let mut res = self
             .db
@@ -109,19 +99,14 @@ impl TokenService {
         let record = AccessTokenRecord::try_from(db_row?).ok()?;
 
         if record.expires_at <= now {
-            let db = self.db.clone();
-            tokio::spawn(async move {
-                let _ = db
-                    .query("DELETE $id RETURN NONE")
-                    .bind(("id", token_rid))
-                    .await;
-            });
+            let _ = self
+                .db
+                .query("DELETE $id RETURN NONE")
+                .bind(("id", token_rid))
+                .await;
             return None;
         }
 
-        self.validation_cache
-            .insert(hashed_token, record.clone())
-            .await;
         Some(record)
     }
 
@@ -152,12 +137,11 @@ impl TokenService {
         }
 
         if !expired_ids.is_empty() {
-            let db = self.db.clone();
-            tokio::spawn(async move {
-                for id in expired_ids {
-                    let _ = db.query("DELETE $id RETURN NONE").bind(("id", id)).await;
-                }
-            });
+            let _ = self
+                .db
+                .query("DELETE $ids RETURN NONE")
+                .bind(("ids", expired_ids))
+                .await;
         }
 
         active
@@ -180,15 +164,7 @@ impl TokenService {
         };
 
         let deleted: Vec<DbAccessToken> = res.take(0).unwrap_or_default();
-        if deleted.is_empty() {
-            return false;
-        }
-
-        for row in deleted {
-            let hash = record_id_to_string(&row.id);
-            self.validation_cache.invalidate(&hash).await;
-        }
-        true
+        !deleted.is_empty()
     }
 
     pub async fn invalidate_token(&self, raw_token: &str) {
@@ -198,23 +174,14 @@ impl TokenService {
             .query("DELETE $id RETURN NONE")
             .bind(("id", rid_str("access_tokens", &hashed_token)))
             .await;
-        self.validation_cache.invalidate(&hashed_token).await;
     }
 
     pub async fn delete_all_for_user(&self, user_id: Uuid) {
-        if let Ok(res) = self
+        let _ = self
             .db
-            .query("DELETE FROM access_tokens WHERE user = $user RETURN BEFORE")
+            .query("DELETE FROM access_tokens WHERE user = $user RETURN NONE")
             .bind(("user", rid("users", user_id)))
-            .await
-            && let Ok(mut res) = res.check()
-        {
-            let deleted: Vec<DbAccessToken> = res.take(0).unwrap_or_default();
-            for row in deleted {
-                let hash = record_id_to_string(&row.id);
-                self.validation_cache.invalidate(&hash).await;
-            }
-        }
+            .await;
     }
 }
 

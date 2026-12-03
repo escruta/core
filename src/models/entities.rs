@@ -137,7 +137,7 @@ pub struct DbSourceJob {
     pub status: String,
     pub result: Option<String>,
     pub error_message: Option<String>,
-    pub file_path: Option<String>,
+    pub storage_key: Option<String>,
     pub file_name: Option<String>,
     pub version: i64,
     pub created_at: Option<DateTime<Utc>>,
@@ -236,16 +236,6 @@ pub struct DbEmailVerification {
     pub id: RecordId,
     pub email: String,
     pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, SurrealValue)]
-pub struct DbSseEvent {
-    pub id: RecordId,
-    pub user_id: String,
-    pub event_name: String,
-    pub payload: String,
-    pub origin_node: String,
-    pub created_at: DateTime<Utc>,
 }
 
 // ======================== Domain Row Models ========================
@@ -557,7 +547,7 @@ pub struct SourceJobRow {
     pub status: String,
     pub result: Option<String>,
     pub error_message: Option<String>,
-    pub file_path: Option<String>,
+    pub storage_key: Option<String>,
     pub file_name: Option<String>,
     pub version: i64,
     pub created_at: Option<DateTime<Utc>>,
@@ -577,7 +567,7 @@ impl TryFrom<DbSourceJob> for SourceJobRow {
             status: r.status,
             result: r.result,
             error_message: r.error_message,
-            file_path: r.file_path,
+            storage_key: r.storage_key,
             file_name: r.file_name,
             version: r.version,
             created_at: r.created_at,

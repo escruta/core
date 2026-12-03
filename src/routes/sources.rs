@@ -184,7 +184,7 @@ async fn create_source_url(
         .check()?;
 
     let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
-    state.notebook_context.evict();
+    state.notebook_context.evict(notebook_id).await;
 
     state
         .source_jobs
@@ -300,65 +300,67 @@ async fn upload_source(
         )));
     }
 
-    tokio::fs::create_dir_all(&state.config.uploads_dir)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create upload dir: {e}")))?;
-
-    let temp_path = state
-        .config
-        .uploads_dir
-        .join(format!("upload-{}.bin", Uuid::new_v4()));
-    tokio::fs::write(&temp_path, &bytes)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to store file: {e}")))?;
-
     let resolved_group = resolve_source_group(&state.db, notebook_id, group_id).await?;
     let id = Uuid::now_v7();
     let now = Utc::now();
+    let storage_key = format!("uploads/{notebook_id}/{id}/{}.bin", Uuid::new_v4());
 
     state
-        .db
-        .query(
-            r#"
-            CREATE $id CONTENT {
-                notebook: $notebook,
-                source_group: $source_group,
-                icon: $icon,
-                title: $title,
-                content: '',
-                is_converted_by_ai: false,
-                status: 'PENDING',
-                source_type: 'FILE',
-                link: NONE,
-                created_at: $now,
-                updated_at: $now
-            } RETURN NONE
-            "#,
-        )
-        .bind(("id", rid("sources", id)))
-        .bind(("notebook", rid("notebooks", notebook_id)))
-        .bind((
-            "source_group",
-            resolved_group.map(|g| rid("source_groups", g)),
-        ))
-        .bind(("icon", icon.clone()))
-        .bind(("title", clean_title.clone()))
-        .bind(("now", now))
-        .await?
-        .check()?;
-
-    let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
-    state.notebook_context.evict();
-
-    state
-        .source_jobs
-        .start_extract_job(
-            id,
-            notebook_id,
-            Some(temp_path.to_string_lossy().to_string()),
-            file_name,
+        .blob_storage
+        .put(
+            &storage_key,
+            bytes::Bytes::from(bytes),
+            content_type.as_deref(),
         )
         .await?;
+
+    let create_and_enqueue: AppResult<()> = async {
+        state
+            .db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    notebook: $notebook,
+                    source_group: $source_group,
+                    icon: $icon,
+                    title: $title,
+                    content: '',
+                    is_converted_by_ai: false,
+                    status: 'PENDING',
+                    source_type: 'FILE',
+                    link: NONE,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("sources", id)))
+            .bind(("notebook", rid("notebooks", notebook_id)))
+            .bind((
+                "source_group",
+                resolved_group.map(|g| rid("source_groups", g)),
+            ))
+            .bind(("icon", icon.clone()))
+            .bind(("title", clean_title.clone()))
+            .bind(("now", now))
+            .await?
+            .check()?;
+
+        let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
+        state.notebook_context.evict(notebook_id).await;
+
+        state
+            .source_jobs
+            .start_extract_job(id, notebook_id, Some(storage_key.clone()), file_name)
+            .await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = create_and_enqueue {
+        let _ = state.blob_storage.delete(&storage_key).await;
+        return Err(err);
+    }
 
     let row = SourceRow {
         id,
@@ -434,7 +436,7 @@ async fn create_source_text(
         .check()?;
 
     let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
-    state.notebook_context.evict();
+    state.notebook_context.evict(notebook_id).await;
 
     state
         .source_jobs
@@ -569,7 +571,7 @@ async fn delete_source(
         .check()?;
 
     let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
-    state.notebook_context.evict();
+    state.notebook_context.evict(notebook_id).await;
 
     Ok(Json(SourceResponseDTO::from(&source)))
 }
@@ -618,7 +620,7 @@ async fn generate_source_summary(
         StatusCode::ACCEPTED,
         Json(JobStartedResponse::simple(
             job_id,
-            "Summary generation started. It will be published via SSE when ready.",
+            "Summary generation started. It will be published in real time when ready.",
         )),
     ))
 }

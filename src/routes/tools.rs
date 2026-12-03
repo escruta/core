@@ -71,7 +71,7 @@ async fn start_generation(
         StatusCode::ACCEPTED,
         Json(JobStartedResponse {
             job_id: job.id,
-            message: "Generation started. It will be published via SSE when ready.".to_string(),
+            message: "Generation started. It will be published in real time when ready.".to_string(),
             job: Some(job_resp),
         }),
     ))
