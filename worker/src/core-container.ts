@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import {
   BINDINGS_VIRTUAL_HOST,
+  DEV_PORT_HEADER,
   LOCAL_DB_VIRTUAL_HOST,
   buildContainerEnv,
   isLocalLoopbackHostname,
@@ -14,6 +15,9 @@ const CONTAINER_PORT = 8080;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes scale-to-zero
 const MAX_INACTIVITY_TIMEOUT_MS = 6 * 60 * 60 * 1000; // 6 hours Cloudflare limit
 const DRAIN_TIMEOUT_MS = 20_000;
+const STARTUP_MAX_ATTEMPTS = 2;
+const LIVENESS_MAX_PROBES = 120;
+const LIVENESS_PROBE_INTERVAL_MS = 250;
 const SIGTERM = 15;
 
 type ContainerInstanceType =
@@ -57,6 +61,7 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
   private ready = false;
   private starting: Promise<void> | undefined;
   private monitoring: Promise<void> | undefined;
+  private lastExitError: unknown;
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -70,10 +75,13 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    let localDevPort: string | null = null;
+    const explicitDevPort = request.headers.get(DEV_PORT_HEADER)?.trim() || null;
+    let localDevPort: string | null = explicitDevPort;
     if (isLocalLoopbackHostname(url.hostname)) {
       localDevPort = url.port || "8787";
       await this.ctx.storage.put("localDevPort", localDevPort);
+    } else if (explicitDevPort) {
+      await this.ctx.storage.put("localDevPort", explicitDevPort);
     } else if (url.hostname === "container") {
       localDevPort = (await this.ctx.storage.get<string>("localDevPort")) ?? null;
     }
@@ -89,13 +97,24 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
     url.host = "container";
     const forwarded = new Request(url, request);
     forwarded.headers.delete("host");
+    forwarded.headers.delete(DEV_PORT_HEADER);
+    // Let Cloudflare's edge handle client-facing HTTP compression; avoid compressing
+    // on the internal Worker <-> Container loopback hop where workerd injects Accept-Encoding.
+    forwarded.headers.delete("accept-encoding");
 
     const clientIp = request.headers.get("cf-connecting-ip");
     if (clientIp && !forwarded.headers.has("x-forwarded-for")) {
       forwarded.headers.set("x-forwarded-for", clientIp);
     }
 
-    return this.ctx.container!.getTcpPort(CONTAINER_PORT).fetch(forwarded);
+    try {
+      return await this.ctx.container!.getTcpPort(CONTAINER_PORT).fetch(forwarded);
+    } catch (error) {
+      if (!this.ctx.container?.running) {
+        this.ready = false;
+      }
+      throw error;
+    }
   }
 
   private async ensureReady(localDevPort: string | null): Promise<void> {
@@ -104,6 +123,38 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
       throw new Error("Container binding is not configured on CoreContainer Durable Object");
     }
 
+    let lastStartupError: unknown;
+    for (let bootAttempt = 1; bootAttempt <= STARTUP_MAX_ATTEMPTS; bootAttempt += 1) {
+      try {
+        await this.startAndWaitUntilLive(container, localDevPort);
+        return;
+      } catch (error) {
+        lastStartupError = error;
+        this.ready = false;
+        console.warn(
+          `Escruta Core container startup attempt ${bootAttempt}/${STARTUP_MAX_ATTEMPTS} failed:`,
+          error,
+        );
+        try {
+          await container.destroy("Resetting container after failed startup");
+        } catch {
+          // Container may already be stopped or have no active instance.
+        }
+        if (bootAttempt < STARTUP_MAX_ATTEMPTS) {
+          await scheduler.wait(500);
+        }
+      }
+    }
+
+    throw new Error("Escruta Core container did not become ready on port 8080", {
+      cause: lastStartupError,
+    });
+  }
+
+  private async startAndWaitUntilLive(
+    container: Container,
+    localDevPort: string | null,
+  ): Promise<void> {
     const targetImage = container.images.base;
     const inactivityMs = resolveInactivityTimeoutMs(this.env.ESCRUTA_CONTAINER_INACTIVITY_MS);
 
@@ -115,6 +166,9 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
         await this.drainAndStop(container);
       }
     }
+
+    let exitedDuringStartup = false;
+    this.lastExitError = undefined;
 
     if (!container.running) {
       this.ready = false;
@@ -136,12 +190,19 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
       });
     }
 
-    this.observeExit();
+    this.observeExit(() => {
+      exitedDuringStartup = true;
+    });
     await container.setInactivityTimeout(inactivityMs);
 
     const port = container.getTcpPort(CONTAINER_PORT);
     let lastError: unknown;
-    for (let attempt = 0; attempt < 150; attempt += 1) {
+    for (let attempt = 0; attempt < LIVENESS_MAX_PROBES; attempt += 1) {
+      if (exitedDuringStartup || !container.running) {
+        throw new Error("Escruta Core container exited before becoming ready", {
+          cause: this.lastExitError ?? lastError,
+        });
+      }
       try {
         const probe = await port.fetch("http://container/actuator/health/liveness", {
           signal: AbortSignal.timeout(1000),
@@ -155,10 +216,10 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
       } catch (error) {
         lastError = error;
       }
-      await scheduler.wait(200);
+      await scheduler.wait(LIVENESS_PROBE_INTERVAL_MS);
     }
 
-    throw new Error("Escruta Core container did not become ready on port 8080", {
+    throw new Error("Escruta Core container liveness probe timed out on port 8080", {
       cause: lastError,
     });
   }
@@ -186,8 +247,11 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
     }
   }
 
-  private observeExit(): void {
+  private observeExit(onExit?: () => void): void {
     if (this.monitoring || !this.ctx.container) {
+      if (this.monitoring && onExit) {
+        void this.monitoring.finally(onExit);
+      }
       return;
     }
     this.monitoring = this.ctx.container
@@ -196,11 +260,13 @@ export class CoreContainer extends DurableObject<WorkerEnv> {
         console.log("Escruta Core container stopped cleanly");
       })
       .catch((error: unknown) => {
+        this.lastExitError = error;
         console.error("Escruta Core container exited with error:", error);
       })
       .finally(() => {
         this.ready = false;
         this.monitoring = undefined;
+        onExit?.();
       });
     this.ctx.waitUntil(this.monitoring);
   }

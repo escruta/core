@@ -493,19 +493,32 @@ impl ToolsGenerationService {
 
     /// Executes a single queued tool generation job idempotently.
     /// Invoked by `POST /internal/jobs/tool/{jobId}` from the Cloudflare Queue consumer.
-    pub async fn process_job(&self, job_id: Uuid, is_final_attempt: bool) -> JobExecutionOutcome {
+    pub async fn process_job(
+        &self,
+        job_id: Uuid,
+        attempt: u32,
+        is_final_attempt: bool,
+    ) -> JobExecutionOutcome {
         let stale_before = Utc::now() - ChronoDuration::minutes(STALE_JOB_MINUTES);
+        let claim_sql = if attempt > 1 {
+            r#"
+            UPDATE ONLY $id
+            SET status = 'PROCESSING', updated_at = time::now()
+            WHERE status IN ['PENDING', 'PROCESSING']
+            RETURN AFTER
+            "#
+        } else {
+            r#"
+            UPDATE ONLY $id
+            SET status = 'PROCESSING', updated_at = time::now()
+            WHERE status = 'PENDING'
+               OR (status = 'PROCESSING' AND updated_at < $stale_before)
+            RETURN AFTER
+            "#
+        };
         let claim_res = self
             .db
-            .query(
-                r#"
-                UPDATE ONLY $id
-                SET status = 'PROCESSING', updated_at = time::now()
-                WHERE status = 'PENDING'
-                   OR (status = 'PROCESSING' AND updated_at < $stale_before)
-                RETURN AFTER
-                "#,
-            )
+            .query(claim_sql)
             .bind(("id", rid("generation_jobs", job_id)))
             .bind(("stale_before", stale_before))
             .await
@@ -524,6 +537,20 @@ impl ToolsGenerationService {
         };
 
         let Some(mut job) = claimed else {
+            let current_status = self
+                .db
+                .query("SELECT VALUE status FROM ONLY $id")
+                .bind(("id", rid("generation_jobs", job_id)))
+                .await
+                .ok()
+                .and_then(|r| r.check().ok())
+                .and_then(|mut r| r.take::<Option<String>>(0).ok())
+                .flatten();
+            if current_status.as_deref() == Some("PROCESSING") {
+                return JobExecutionOutcome::Retry(
+                    "Tool generation job is currently being processed".to_string(),
+                );
+            }
             return JobExecutionOutcome::Ack;
         };
 
@@ -610,36 +637,71 @@ impl ToolsGenerationService {
                     job.r#type,
                     msg
                 );
-
-                let now = Utc::now();
-                let _ = self
-                    .db
-                    .query(
-                        r#"
-                        UPDATE $id
-                        SET status = 'FAILED',
-                            error_message = $err,
-                            completed_at = $now,
-                            updated_at = $now,
-                            version = version + 1
-                        RETURN NONE
-                        "#,
-                    )
-                    .bind(("id", rid("generation_jobs", job.id)))
-                    .bind(("err", msg.clone()))
-                    .bind(("now", now))
-                    .await;
-
-                job.status = JobStatus::Failed.as_db_str().to_string();
-                job.error_message = Some(msg);
-                job.completed_at = Some(now);
-                job.updated_at = Some(now);
-
-                let _ = touch_notebook_last_activity(&self.db, notebook_id).await;
-                self.publish_event(&job, user_id, notebook_id).await;
+                self.mark_job_failed(&mut job, msg).await;
                 JobExecutionOutcome::Ack
             }
         }
+    }
+
+    /// Marks a non-terminal tool generation job as FAILED when the Queue consumer
+    /// exhausts retries due to container/network timeouts or crashes.
+    pub async fn fail_job(&self, job_id: Uuid, reason: &str) {
+        let res = self
+            .db
+            .query(
+                r#"
+                SELECT * FROM ONLY $id
+                WHERE status IN ['PENDING', 'PROCESSING']
+                "#,
+            )
+            .bind(("id", rid("generation_jobs", job_id)))
+            .await
+            .and_then(|r| r.check());
+
+        let Some(mut job) = res
+            .ok()
+            .and_then(|mut r| r.take::<Option<DbGenerationJob>>(0).ok().flatten())
+            .and_then(|r| GenerationJobRow::try_from(r).ok())
+        else {
+            return;
+        };
+
+        tracing::error!(
+            "Finalizing failed tool job {} ({}) after exhausted queue retries: {}",
+            job_id,
+            job.r#type,
+            reason
+        );
+        self.mark_job_failed(&mut job, reason.to_string()).await;
+    }
+
+    async fn mark_job_failed(&self, job: &mut GenerationJobRow, msg: String) {
+        let now = Utc::now();
+        let _ = self
+            .db
+            .query(
+                r#"
+                UPDATE $id
+                SET status = 'FAILED',
+                    error_message = $err,
+                    completed_at = $now,
+                    updated_at = $now,
+                    version = version + 1
+                RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("generation_jobs", job.id)))
+            .bind(("err", msg.clone()))
+            .bind(("now", now))
+            .await;
+
+        job.status = JobStatus::Failed.as_db_str().to_string();
+        job.error_message = Some(msg);
+        job.completed_at = Some(now);
+        job.updated_at = Some(now);
+
+        let _ = touch_notebook_last_activity(&self.db, job.notebook_id).await;
+        self.publish_event(job, job.user_id, job.notebook_id).await;
     }
 
     async fn generate_content(

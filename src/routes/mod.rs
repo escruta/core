@@ -20,16 +20,11 @@ use crate::error::AppError;
 use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
 use axum::Router;
-use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
-use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 const MAX_BODY_SIZE_BYTES: usize = 50 * 1024 * 1024; // 50MB
 
 pub fn build_router(state: AppState) -> Router {
-    let compression_predicate =
-        SizeAbove::new(1024).and(NotForContentType::new("text/event-stream"));
-
     Router::new()
         .merge(index::router())
         .merge(actuator::public_router())
@@ -49,7 +44,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(learning_memory::router())
         .merge(notifications::router())
         .fallback(|| async { AppError::NotFound(None) })
-        .layer(CompressionLayer::new().compress_when(compression_predicate))
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

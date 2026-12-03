@@ -299,7 +299,8 @@ mod tests {
         assert_eq!(svc.verify_ws_ticket("invalid.ticket.value"), None);
 
         // Tampered signature must fail
-        let tampered = format!("{}0", &issued.ticket[..issued.ticket.len() - 1]);
+        let replacement = if issued.ticket.ends_with('0') { '1' } else { '0' };
+        let tampered = format!("{}{}", &issued.ticket[..issued.ticket.len() - 1], replacement);
         assert_eq!(svc.verify_ws_ticket(&tampered), None);
 
         // Expired ticket must fail

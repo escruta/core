@@ -8,7 +8,7 @@ use uuid::Uuid;
 const CHUNK_SIZE: usize = 2000;
 const CHUNK_OVERLAP: usize = 200;
 const MAX_CHUNKS: usize = 10_000;
-const BATCH_SIZE: usize = 500;
+const BATCH_SIZE: usize = 100;
 
 static PARAGRAPH_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
 
@@ -46,16 +46,17 @@ impl ChunkIndexingService {
         let safe_title = title.unwrap_or("Untitled").to_string();
         let link_owned = link.map(ToString::to_string);
 
-        let mut sql = String::from(
-            "BEGIN TRANSACTION;\nDELETE FROM source_chunks WHERE source = $source RETURN NONE;\n",
-        );
-        let mut batches: Vec<(String, Vec<DbSourceChunk>)> = Vec::new();
+        self.db
+            .query("DELETE FROM source_chunks WHERE source = $source RETURN NONE")
+            .bind(("source", source_rid.clone()))
+            .await?
+            .check()?;
 
+        // Insert in bounded per-batch queries so large documents (e.g. 700+ page textbooks
+        // with BM25 fulltext indexing) never exceed SurrealDB's single-transaction timeout
+        // or HTTP RPC payload limits.
         for (batch_idx, batch) in parts.chunks(BATCH_SIZE).enumerate() {
             let base_index = batch_idx * BATCH_SIZE;
-            let param = format!("batch_{batch_idx}");
-            sql.push_str(&format!("INSERT INTO source_chunks ${param} RETURN NONE;\n"));
-
             let docs: Vec<DbSourceChunk> = batch
                 .iter()
                 .enumerate()
@@ -69,15 +70,13 @@ impl ChunkIndexingService {
                     content: text.clone(),
                 })
                 .collect();
-            batches.push((param, docs));
-        }
-        sql.push_str("COMMIT TRANSACTION;");
 
-        let mut query = self.db.query(sql).bind(("source", source_rid));
-        for (param, docs) in batches {
-            query = query.bind((param, docs));
+            self.db
+                .query("INSERT INTO source_chunks $docs RETURN NONE")
+                .bind(("docs", docs))
+                .await?
+                .check()?;
         }
-        query.await?.check()?;
 
         Ok(())
     }

@@ -186,10 +186,18 @@ async fn create_source_url(
     let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict(notebook_id).await;
 
-    state
+    if let Err(err) = state
         .source_jobs
         .start_extract_job(id, notebook_id, None, None)
-        .await?;
+        .await
+    {
+        let _ = state
+            .db
+            .query("DELETE $id RETURN NONE")
+            .bind(("id", rid("sources", id)))
+            .await;
+        return Err(err);
+    }
 
     let row = SourceRow {
         id,
@@ -359,6 +367,11 @@ async fn upload_source(
 
     if let Err(err) = create_and_enqueue {
         let _ = state.blob_storage.delete(&storage_key).await;
+        let _ = state
+            .db
+            .query("DELETE $id RETURN NONE")
+            .bind(("id", rid("sources", id)))
+            .await;
         return Err(err);
     }
 
@@ -438,10 +451,18 @@ async fn create_source_text(
     let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict(notebook_id).await;
 
-    state
+    if let Err(err) = state
         .source_jobs
         .start_extract_job(id, notebook_id, None, None)
-        .await?;
+        .await
+    {
+        let _ = state
+            .db
+            .query("DELETE $id RETURN NONE")
+            .bind(("id", rid("sources", id)))
+            .await;
+        return Err(err);
+    }
 
     let row = SourceRow {
         id,

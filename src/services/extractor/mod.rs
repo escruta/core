@@ -9,7 +9,10 @@ use crate::error::{AppError, AppResult};
 use crate::models::ExtractorResponse;
 use async_trait::async_trait;
 use std::path::Path;
+use std::time::Duration;
 use url::Url;
+
+const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SUPPORTED_TYPES: &[&str] = &[
     "application/pdf",
@@ -84,10 +87,17 @@ impl ContentExtractor for NativeContentExtractor {
     async fn extract_bytes(&self, bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse> {
         let filename_owned = filename.to_string();
 
-        let (title, content) = tokio::task::spawn_blocking(move || {
-            extract_file_bytes(bytes, &filename_owned)
-        })
+        let (title, content) = tokio::time::timeout(
+            EXTRACTION_TIMEOUT,
+            tokio::task::spawn_blocking(move || extract_file_bytes(bytes, &filename_owned)),
+        )
         .await
+        .map_err(|_| {
+            AppError::Internal(anyhow::anyhow!(
+                "Document extraction timed out after {}s",
+                EXTRACTION_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Extraction task failed: {e}")))??;
 
         if content.trim().is_empty() {
@@ -105,9 +115,18 @@ impl ContentExtractor for NativeContentExtractor {
     async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse> {
         let fetched = http::fetch_url(&self.client, url, self.allow_private_ips).await?;
 
-        let (title, content) = tokio::task::spawn_blocking(move || extract_fetched_url(fetched))
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Extraction task failed: {e}")))??;
+        let (title, content) = tokio::time::timeout(
+            EXTRACTION_TIMEOUT,
+            tokio::task::spawn_blocking(move || extract_fetched_url(fetched)),
+        )
+        .await
+        .map_err(|_| {
+            AppError::Internal(anyhow::anyhow!(
+                "URL extraction timed out after {}s",
+                EXTRACTION_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Extraction task failed: {e}")))??;
 
         if content.trim().is_empty() {
             return Err(AppError::Internal(anyhow::anyhow!(

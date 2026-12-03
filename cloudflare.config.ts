@@ -44,6 +44,7 @@ export default defineConfig({
       EMAIL: bindings.sendEmail(),
       // Runtime defaults forwarded to the stateless Rust container
       ESCRUTA_CONTAINER_POOL_SIZE: bindings.text("3"),
+      ESCRUTA_JOB_CONTAINER_POOL_SIZE: bindings.text("2"),
       ESCRUTA_CONTAINER_INSTANCE_TYPE: bindings.text("basic"),
       ESCRUTA_CONTAINER_INACTIVITY_MS: bindings.text("300000"),
       ESCRUTA_JOB_MAX_ATTEMPTS: bindings.text("4"),
@@ -66,10 +67,10 @@ export default defineConfig({
     triggers: [
       triggers.queue({
         name: "escruta-jobs",
-        maxBatchSize: 5,
-        maxBatchTimeout: 2,
+        maxBatchSize: 1,
+        maxBatchTimeout: 1,
         maxRetries: 3,
-        retryDelay: 10,
+        retryDelay: 15,
         maxConcurrency: 10,
         deadLetterQueue: "escruta-jobs-dlq",
       }),

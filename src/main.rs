@@ -138,10 +138,10 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     match msg.kind {
                         QueueJobKind::Source => {
-                            let _ = s.source_jobs.process_job(msg.job_id, true).await;
+                            let _ = s.source_jobs.process_job(msg.job_id, 1, true).await;
                         }
                         QueueJobKind::Tool => {
-                            let _ = s.tools_generation.process_job(msg.job_id, true).await;
+                            let _ = s.tools_generation.process_job(msg.job_id, 1, true).await;
                         }
                     }
                 });

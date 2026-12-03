@@ -263,19 +263,32 @@ impl SourceJobService {
 
     /// Executes a single queued source job idempotently.
     /// Invoked by `POST /internal/jobs/source/{jobId}` from the Cloudflare Queue consumer.
-    pub async fn process_job(&self, job_id: Uuid, is_final_attempt: bool) -> JobExecutionOutcome {
+    pub async fn process_job(
+        &self,
+        job_id: Uuid,
+        attempt: u32,
+        is_final_attempt: bool,
+    ) -> JobExecutionOutcome {
         let stale_before = Utc::now() - ChronoDuration::minutes(STALE_JOB_MINUTES);
+        let claim_sql = if attempt > 1 {
+            r#"
+            UPDATE ONLY $id
+            SET status = 'PROCESSING', updated_at = time::now()
+            WHERE status IN ['PENDING', 'PROCESSING']
+            RETURN AFTER
+            "#
+        } else {
+            r#"
+            UPDATE ONLY $id
+            SET status = 'PROCESSING', updated_at = time::now()
+            WHERE status = 'PENDING'
+               OR (status = 'PROCESSING' AND updated_at < $stale_before)
+            RETURN AFTER
+            "#
+        };
         let claim_res = self
             .db
-            .query(
-                r#"
-                UPDATE ONLY $id
-                SET status = 'PROCESSING', updated_at = time::now()
-                WHERE status = 'PENDING'
-                   OR (status = 'PROCESSING' AND updated_at < $stale_before)
-                RETURN AFTER
-                "#,
-            )
+            .query(claim_sql)
             .bind(("id", rid("source_jobs", job_id)))
             .bind(("stale_before", stale_before))
             .await
@@ -294,6 +307,20 @@ impl SourceJobService {
         };
 
         let Some(mut job) = claimed else {
+            let current_status = self
+                .db
+                .query("SELECT VALUE status FROM ONLY $id")
+                .bind(("id", rid("source_jobs", job_id)))
+                .await
+                .ok()
+                .and_then(|r| r.check().ok())
+                .and_then(|mut r| r.take::<Option<String>>(0).ok())
+                .flatten();
+            if current_status.as_deref() == Some("PROCESSING") {
+                return JobExecutionOutcome::Retry(
+                    "Source job is currently being processed".to_string(),
+                );
+            }
             return JobExecutionOutcome::Ack;
         };
 
@@ -354,85 +381,131 @@ impl SourceJobService {
             Err(err) => {
                 let err_msg = err.to_string();
                 tracing::error!("Source job {} ({}) failed: {}", job_id, job.r#type, err_msg);
-                let now = Utc::now();
-                if job_type == SourceJobType::Extract {
-                    if let Some(sid) = job.source_id {
-                        let _ = self
-                            .db
-                            .query(
-                                r#"
-                                BEGIN TRANSACTION;
-                                UPDATE $job_id
-                                SET status = 'FAILED',
-                                    error_message = $err,
-                                    completed_at = $now,
-                                    updated_at = $now,
-                                    version = version + 1
-                                RETURN NONE;
-                                UPDATE $source_id
-                                SET status = 'FAILED', updated_at = time::now()
-                                RETURN NONE;
-                                COMMIT TRANSACTION;
-                                "#,
-                            )
-                            .bind(("job_id", rid("source_jobs", job.id)))
-                            .bind(("source_id", rid("sources", sid)))
-                            .bind(("err", err_msg.clone()))
-                            .bind(("now", now))
-                            .await;
-                    } else {
-                        let _ = self
-                            .db
-                            .query(
-                                r#"
-                                UPDATE $job_id
-                                SET status = 'FAILED',
-                                    error_message = $err,
-                                    completed_at = $now,
-                                    updated_at = $now,
-                                    version = version + 1
-                                RETURN NONE
-                                "#,
-                            )
-                            .bind(("job_id", rid("source_jobs", job.id)))
-                            .bind(("err", err_msg.clone()))
-                            .bind(("now", now))
-                            .await;
-                    }
-                    if let Some(nb_id) = job.notebook_id {
-                        let _ = touch_notebook_last_activity(&self.db, nb_id).await;
-                    }
-                } else {
-                    let _ = self
-                        .db
-                        .query(
-                            r#"
-                            UPDATE $job_id
-                            SET status = 'FAILED',
-                                error_message = $err,
-                                completed_at = $now,
-                                updated_at = $now,
-                                version = version + 1
-                            RETURN NONE
-                            "#,
-                        )
-                        .bind(("job_id", rid("source_jobs", job.id)))
-                        .bind(("err", err_msg.clone()))
-                        .bind(("now", now))
-                        .await;
-                    if let Some(nb_id) = job.notebook_id {
-                        let _ = touch_notebook_last_activity(&self.db, nb_id).await;
-                    }
-                }
-                if let Some(ref key) = job.storage_key {
-                    let _ = self.blob_storage.delete(key).await;
-                }
-                job.error_message = Some(err_msg);
-                job.status = JobStatus::Failed.as_db_str().to_string();
-                self.publish_failure(&job, job_type).await;
+                self.mark_job_failed(&mut job, job_type, err_msg).await;
                 JobExecutionOutcome::Ack
             }
         }
+    }
+
+    /// Marks a non-terminal source job as FAILED when the Queue consumer exhausts
+    /// retries due to container/network timeouts or crashes.
+    pub async fn fail_job(&self, job_id: Uuid, reason: &str) {
+        let res = self
+            .db
+            .query(
+                r#"
+                SELECT * FROM ONLY $id
+                WHERE status IN ['PENDING', 'PROCESSING']
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .await
+            .and_then(|r| r.check());
+
+        let Some(mut job) = res
+            .ok()
+            .and_then(|mut r| r.take::<Option<DbSourceJob>>(0).ok().flatten())
+            .and_then(|r| SourceJobRow::try_from(r).ok())
+        else {
+            return;
+        };
+
+        let Some(job_type) = SourceJobType::from_db_str(&job.r#type) else {
+            return;
+        };
+
+        tracing::error!(
+            "Finalizing failed source job {} ({}) after exhausted queue retries: {}",
+            job_id,
+            job.r#type,
+            reason
+        );
+        self.mark_job_failed(&mut job, job_type, reason.to_string())
+            .await;
+    }
+
+    async fn mark_job_failed(
+        &self,
+        job: &mut SourceJobRow,
+        job_type: SourceJobType,
+        err_msg: String,
+    ) {
+        let now = Utc::now();
+        if job_type == SourceJobType::Extract {
+            if let Some(sid) = job.source_id {
+                let _ = self
+                    .db
+                    .query(
+                        r#"
+                        BEGIN TRANSACTION;
+                        UPDATE $job_id
+                        SET status = 'FAILED',
+                            error_message = $err,
+                            completed_at = $now,
+                            updated_at = $now,
+                            version = version + 1
+                        RETURN NONE;
+                        UPDATE $source_id
+                        SET status = 'FAILED', updated_at = time::now()
+                        RETURN NONE;
+                        COMMIT TRANSACTION;
+                        "#,
+                    )
+                    .bind(("job_id", rid("source_jobs", job.id)))
+                    .bind(("source_id", rid("sources", sid)))
+                    .bind(("err", err_msg.clone()))
+                    .bind(("now", now))
+                    .await;
+            } else {
+                let _ = self
+                    .db
+                    .query(
+                        r#"
+                        UPDATE $job_id
+                        SET status = 'FAILED',
+                            error_message = $err,
+                            completed_at = $now,
+                            updated_at = $now,
+                            version = version + 1
+                        RETURN NONE
+                        "#,
+                    )
+                    .bind(("job_id", rid("source_jobs", job.id)))
+                    .bind(("err", err_msg.clone()))
+                    .bind(("now", now))
+                    .await;
+            }
+            if let Some(nb_id) = job.notebook_id {
+                let _ = touch_notebook_last_activity(&self.db, nb_id).await;
+            }
+        } else {
+            let _ = self
+                .db
+                .query(
+                    r#"
+                    UPDATE $job_id
+                    SET status = 'FAILED',
+                        error_message = $err,
+                        completed_at = $now,
+                        updated_at = $now,
+                        version = version + 1
+                    RETURN NONE
+                    "#,
+                )
+                .bind(("job_id", rid("source_jobs", job.id)))
+                .bind(("err", err_msg.clone()))
+                .bind(("now", now))
+                .await;
+            if let Some(nb_id) = job.notebook_id {
+                let _ = touch_notebook_last_activity(&self.db, nb_id).await;
+            }
+        }
+        if let Some(ref key) = job.storage_key {
+            let _ = self.blob_storage.delete(key).await;
+        }
+        job.error_message = Some(err_msg);
+        job.status = JobStatus::Failed.as_db_str().to_string();
+        self.publish_failure(job, job_type).await;
     }
 
     async fn process_extract(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {

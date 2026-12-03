@@ -8,6 +8,7 @@ export interface QueueJobMessage {
 export interface WorkerRuntimeVars {
   ESCRUTA_INTERNAL_SECRET?: string;
   ESCRUTA_CONTAINER_POOL_SIZE?: string;
+  ESCRUTA_JOB_CONTAINER_POOL_SIZE?: string;
   ESCRUTA_CONTAINER_INSTANCE_TYPE?: string;
   ESCRUTA_CONTAINER_INACTIVITY_MS?: string;
   ESCRUTA_JOB_MAX_ATTEMPTS?: string;
@@ -45,6 +46,7 @@ export interface WorkerRuntimeVars {
 export type WorkerEnv = Omit<Env, keyof WorkerRuntimeVars> & WorkerRuntimeVars;
 
 export const INTERNAL_SECRET_HEADER = "x-escruta-internal-secret";
+export const DEV_PORT_HEADER = "x-escruta-dev-port";
 export const BINDINGS_VIRTUAL_HOST = "bindings.internal";
 export const LOCAL_DB_VIRTUAL_HOST = "surreal.local";
 export const DEFAULT_DEV_INTERNAL_SECRET = "escruta-dev-internal-secret";

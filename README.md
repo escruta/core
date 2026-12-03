@@ -113,7 +113,8 @@ cargo run
 | Variable                                      | Description                                                                                       | Default                                    |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------ |
 | `ESCRUTA_INTERNAL_SECRET`                     | Shared secret authenticating Worker ↔ Container internal routes and HMAC-SHA256 WebSocket tickets | (Required in prod)                         |
-| `ESCRUTA_CONTAINER_POOL_SIZE`                 | Number of stateless container Durable Objects in the routing pool                                 | `3`                                        |
+| `ESCRUTA_CONTAINER_POOL_SIZE`                 | Number of stateless API container Durable Objects in the production routing pool                  | `3`                                        |
+| `ESCRUTA_JOB_CONTAINER_POOL_SIZE`             | Number of dedicated job container Durable Objects for Cloudflare Queue workers in production      | `2`                                        |
 | `ESCRUTA_CONTAINER_INSTANCE_TYPE`             | Cloudflare Container instance (`lite`, `basic`, `standard-1`..`standard-4`)                       | `basic`                                    |
 | `ESCRUTA_CONTAINER_INACTIVITY_MS`             | Scale-to-zero inactivity timeout in milliseconds                                                  | `300000` (5m)                              |
 | `ESCRUTA_JOB_MAX_ATTEMPTS`                    | Total queue delivery attempts (`1 + maxRetries`)                                                  | `4`                                        |

@@ -1,4 +1,4 @@
-use crate::auth::AppPath;
+use crate::auth::{AppJson, AppPath};
 use crate::error::{AppError, AppResult};
 use crate::services::queue::JobExecutionOutcome;
 use crate::services::realtime::constant_time_secret_eq;
@@ -9,11 +9,17 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 const JOB_ATTEMPT_HEADER: &str = "x-escruta-job-attempt";
 const JOB_MAX_ATTEMPTS_HEADER: &str = "x-escruta-job-max-attempts";
+
+#[derive(Debug, Deserialize)]
+struct FailJobPayload {
+    reason: Option<String>,
+}
 
 /// Internal serverless job execution routes invoked exclusively by the
 /// Cloudflare Queue consumer Worker (blocked from public traffic at the Worker edge
@@ -21,7 +27,12 @@ const JOB_MAX_ATTEMPTS_HEADER: &str = "x-escruta-job-max-attempts";
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/internal/jobs/source/{jobId}", post(process_source_job))
+        .route(
+            "/internal/jobs/source/{jobId}/fail",
+            post(fail_source_job),
+        )
         .route("/internal/jobs/tool/{jobId}", post(process_tool_job))
+        .route("/internal/jobs/tool/{jobId}/fail", post(fail_tool_job))
 }
 
 struct InternalAuth;
@@ -59,14 +70,30 @@ async fn process_source_job(
     AppPath(job_id): AppPath<Uuid>,
     headers: HeaderMap,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    let is_final = is_final_attempt(&headers);
-    match state.source_jobs.process_job(job_id, is_final).await {
+    let (attempt, is_final) = parse_attempt_meta(&headers);
+    match state.source_jobs.process_job(job_id, attempt, is_final).await {
         JobExecutionOutcome::Ack => Ok((StatusCode::OK, Json(json!({ "status": "ack" })))),
         JobExecutionOutcome::Retry(reason) => Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "status": "retry", "reason": reason })),
         )),
     }
+}
+
+async fn fail_source_job(
+    _auth: InternalAuth,
+    State(state): State<AppState>,
+    AppPath(job_id): AppPath<Uuid>,
+    AppJson(payload): AppJson<FailJobPayload>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Source job failed after maximum retry attempts");
+    state.source_jobs.fail_job(job_id, reason).await;
+    Ok((StatusCode::OK, Json(json!({ "status": "failed" }))))
 }
 
 async fn process_tool_job(
@@ -75,8 +102,12 @@ async fn process_tool_job(
     AppPath(job_id): AppPath<Uuid>,
     headers: HeaderMap,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    let is_final = is_final_attempt(&headers);
-    match state.tools_generation.process_job(job_id, is_final).await {
+    let (attempt, is_final) = parse_attempt_meta(&headers);
+    match state
+        .tools_generation
+        .process_job(job_id, attempt, is_final)
+        .await
+    {
         JobExecutionOutcome::Ack => Ok((StatusCode::OK, Json(json!({ "status": "ack" })))),
         JobExecutionOutcome::Retry(reason) => Ok((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -85,7 +116,23 @@ async fn process_tool_job(
     }
 }
 
-fn is_final_attempt(headers: &HeaderMap) -> bool {
+async fn fail_tool_job(
+    _auth: InternalAuth,
+    State(state): State<AppState>,
+    AppPath(job_id): AppPath<Uuid>,
+    AppJson(payload): AppJson<FailJobPayload>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Generation job failed after maximum retry attempts");
+    state.tools_generation.fail_job(job_id, reason).await;
+    Ok((StatusCode::OK, Json(json!({ "status": "failed" }))))
+}
+
+fn parse_attempt_meta(headers: &HeaderMap) -> (u32, bool) {
     let attempt = headers
         .get(JOB_ATTEMPT_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -95,8 +142,9 @@ fn is_final_attempt(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u32>().ok());
 
-    match (attempt, max_attempts) {
+    let is_final = match (attempt, max_attempts) {
         (Some(a), Some(max)) => a >= max,
         _ => true,
-    }
+    };
+    (attempt.unwrap_or(1).max(1), is_final)
 }

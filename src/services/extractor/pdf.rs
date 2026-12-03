@@ -19,7 +19,9 @@ pub fn extract_pdf_bytes(
 
     let options = ConversionOptions {
         detect_headings: true,
-        strip_running_headers_footers: true,
+        // Disabled because pdf_oxide 0.3.x's cross-page running-artifact pass scans every
+        // page twice and can stall for minutes on large textbooks (700+ pages).
+        strip_running_headers_footers: false,
         include_images: false,
         embed_images: false,
         ..Default::default()

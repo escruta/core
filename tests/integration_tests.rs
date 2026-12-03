@@ -2245,6 +2245,152 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
         serde_json::from_str::<Value>(&job_after_final).unwrap()["status"],
         "FAILED"
     );
+
+    // 5. Large responses (> 1KB) must not be gzip-encoded by the container even when
+    // workerd injects `Accept-Encoding: br, gzip` on internal container subrequests.
+    let large_content = "Linear algebra fundamentals and vector spaces. ".repeat(60);
+    let (status, large_src_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({ "title": "Large Source", "content": large_content })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let large_src_id = serde_json::from_str::<Value>(&large_src_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let large_msgs = env.queue.take_messages();
+    assert_eq!(large_msgs.len(), 1);
+    let large_job_id = large_msgs[0].job_id;
+
+    // Simulate a crashed attempt 1 leaving the job in PROCESSING; attempt 2 must reclaim & finish it.
+    env.state
+        .db
+        .query("UPDATE $id SET status = 'PROCESSING', updated_at = time::now() RETURN NONE")
+        .bind(("id", escruta_core::db::rid("source_jobs", large_job_id)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+    // A duplicate attempt 1 while PROCESSING must return 503 Retry instead of silently ACK-ing.
+    let dup_attempt1 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{large_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "1")
+        .header("x-escruta-job-max-attempts", "4")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(dup_attempt1).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Queue retry (attempt 2) reclaims PROCESSING job and completes it.
+    let reclaim_attempt2 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{large_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "2")
+        .header("x-escruta-job-max-attempts", "4")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app
+            .clone()
+            .oneshot(reclaim_attempt2)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let get_large_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/notebooks/{nb_id}/sources/{large_src_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("accept-encoding", "br, gzip")
+        .body(Body::empty())
+        .unwrap();
+    let large_resp = env.app.clone().oneshot(get_large_req).await.unwrap();
+    assert_eq!(large_resp.status(), StatusCode::OK);
+    assert!(
+        large_resp.headers().get("content-encoding").is_none(),
+        "container must not gzip-encode responses when edge handles compression"
+    );
+    let large_resp_bytes = http_body_util::BodyExt::collect(large_resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let large_json: Value = serde_json::from_slice(&large_resp_bytes).unwrap();
+    assert_eq!(large_json["status"], "READY");
+    assert!(large_json["content"].as_str().unwrap().len() > 2000);
+
+    // 6. Final-attempt failure callback marks stuck source job & source FAILED and deletes R2 blob.
+    let fail_boundary = "----ServerlessFailBoundary";
+    let fail_multipart = format!(
+        "--{fail_boundary}\r\n\
+         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+         Broken File\r\n\
+         --{fail_boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"broken.md\"\r\n\
+         Content-Type: text/markdown\r\n\r\n\
+         # Broken test\r\n\
+         --{fail_boundary}--\r\n"
+    );
+    let fail_upload_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/notebooks/{nb_id}/sources/upload"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={fail_boundary}"),
+        )
+        .body(Body::from(fail_multipart))
+        .unwrap();
+    let fail_upload_resp = env.app.clone().oneshot(fail_upload_req).await.unwrap();
+    assert_eq!(fail_upload_resp.status(), StatusCode::CREATED);
+    let fail_upload_bytes = fail_upload_resp.into_body().collect().await.unwrap().to_bytes();
+    let fail_src_id = serde_json::from_slice::<Value>(&fail_upload_bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fail_msgs = env.queue.take_messages();
+    assert_eq!(fail_msgs.len(), 1);
+    let fail_job_id = fail_msgs[0].job_id;
+    assert_eq!(env.blobs.len(), 1);
+
+    let fail_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{fail_job_id}/fail"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"reason":"Container timed out"}"#))
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(fail_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(
+        env.blobs.is_empty(),
+        "R2 blob must be cleaned up when final failure callback runs"
+    );
+    let (_, failed_src_body) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/sources/{fail_src_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&failed_src_body).unwrap()["status"],
+        "FAILED"
+    );
 }
 
 async fn await_tool_job(env: &TestEnv, token: &str, nb_id: &str, job_id: &str) {
