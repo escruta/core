@@ -1,4 +1,4 @@
-use crate::db::{rid, take_count, Db};
+use crate::db::{rid, Db};
 use crate::models::{DbSourceChunk, SourceChunkRow};
 use crate::services::retrieval::{RetrievalService, RetrievedDocument};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -11,8 +11,13 @@ const EXAMPLE_QUESTIONS_TTL_HOURS: i64 = 6;
 
 #[derive(Debug, SurrealValue)]
 struct DbExampleQuestionsCache {
-    example_questions: Option<String>,
-    example_questions_updated_at: Option<DateTime<Utc>>,
+    questions: Vec<String>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, SurrealValue)]
+struct DbNotebookQuestionsRow {
+    example_questions_cache: Option<DbExampleQuestionsCache>,
 }
 
 /// Stateless notebook context and SurrealDB-backed example-questions cache.
@@ -30,18 +35,18 @@ impl NotebookContextService {
     }
 
     pub async fn get_documents(&self, notebook_id: Uuid, limit: usize) -> Vec<RetrievedDocument> {
-        let has_sources = match self
+        let ready_count: i64 = match self
             .db
-            .query("SELECT count() FROM sources WHERE notebook = $notebook GROUP ALL")
+            .query("SELECT VALUE array::len(ready_sources) FROM ONLY $notebook")
             .bind(("notebook", rid("notebooks", notebook_id)))
             .await
             .and_then(|r| r.check())
         {
-            Ok(mut res) => take_count(&mut res, 0).unwrap_or(0),
+            Ok(mut res) => res.take::<Option<i64>>(0).ok().flatten().unwrap_or(0),
             Err(_) => 0,
         };
 
-        if has_sources == 0 {
+        if ready_count == 0 {
             return Vec::new();
         }
 
@@ -98,45 +103,39 @@ impl NotebookContextService {
     }
 
     pub async fn get_cached_example_questions(&self, notebook_id: Uuid) -> Option<Vec<String>> {
-        let res = self
+        let mut res = self
             .db
-            .query(
-                "SELECT example_questions, example_questions_updated_at FROM ONLY $id",
-            )
+            .query("SELECT example_questions_cache FROM ONLY $id")
             .bind(("id", rid("notebooks", notebook_id)))
             .await
             .ok()?
             .check()
             .ok()?;
 
-        let mut res = res;
-        let row: Option<DbExampleQuestionsCache> = res.take(0).ok()?;
-        let row = row?;
-        let updated_at = row.example_questions_updated_at?;
-        if Utc::now() - updated_at > ChronoDuration::hours(EXAMPLE_QUESTIONS_TTL_HOURS) {
+        let row: Option<DbNotebookQuestionsRow> = res.take(0).ok()?;
+        let cache = row?.example_questions_cache?;
+        if Utc::now() - cache.updated_at > ChronoDuration::hours(EXAMPLE_QUESTIONS_TTL_HOURS) {
             return None;
         }
-        let raw = row.example_questions?;
-        serde_json::from_str::<Vec<String>>(&raw).ok()
+        Some(cache.questions)
     }
 
     pub async fn put_cached_example_questions(&self, notebook_id: Uuid, questions: Vec<String>) {
-        let Ok(serialized) = serde_json::to_string(&questions) else {
-            return;
+        let cache = DbExampleQuestionsCache {
+            questions,
+            updated_at: Utc::now(),
         };
         let _ = self
             .db
             .query(
                 r#"
                 UPDATE $id
-                SET example_questions = $questions,
-                    example_questions_updated_at = $now
+                SET example_questions_cache = $cache
                 RETURN NONE
                 "#,
             )
             .bind(("id", rid("notebooks", notebook_id)))
-            .bind(("questions", serialized))
-            .bind(("now", Utc::now()))
+            .bind(("cache", cache))
             .await;
     }
 
@@ -146,8 +145,7 @@ impl NotebookContextService {
             .query(
                 r#"
                 UPDATE $id
-                SET example_questions = NONE,
-                    example_questions_updated_at = NONE
+                SET example_questions_cache = NONE
                 RETURN NONE
                 "#,
             )

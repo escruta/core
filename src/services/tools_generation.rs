@@ -1,4 +1,4 @@
-use crate::db::{record_id_to_uuid, rid, take_count, Db};
+use crate::db::{json_to_surreal_value, record_id_to_uuid, rid, take_count, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     DbGenerationJob, DbSource, DbSourceChunk, DetailLevel, Difficulty, FlashcardsResponse,
@@ -21,7 +21,7 @@ use regex::Regex;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
-use surrealdb::types::RecordId;
+use surrealdb::types::{RecordId, SurrealValue};
 use uuid::Uuid;
 
 const MAX_ACTIVE_JOBS_PER_NOTEBOOK: i64 = 8;
@@ -166,7 +166,9 @@ impl ToolsGenerationService {
             build_initial_title(request.job_type, &normalized_options)
         };
 
-        let options_json = serde_json::to_string(&normalized_options).ok();
+        let options_val = serde_json::to_value(&normalized_options)
+            .ok()
+            .map(json_to_surreal_value);
         let job_id = Uuid::now_v7();
         let now = Utc::now();
 
@@ -194,7 +196,7 @@ impl ToolsGenerationService {
             .bind(("job_type", request.job_type.as_db_str().to_string()))
             .bind(("title", initial_title))
             .bind(("has_custom_title", has_custom_title))
-            .bind(("options", options_json))
+            .bind(("options", options_val))
             .bind(("now", now))
             .await?
             .check()?;
@@ -249,7 +251,9 @@ impl ToolsGenerationService {
         let existing_opts = deserialize_options(job.options.as_deref());
         let base_opts = override_options.or(existing_opts.as_ref());
         let normalized = GenerationOptions::normalize_for(job_type, base_opts, &ready_source_ids)?;
-        let options_json = serde_json::to_string(&normalized).ok();
+        let options_val = serde_json::to_value(&normalized)
+            .ok()
+            .map(json_to_surreal_value);
         let now = Utc::now();
 
         let mut res = self
@@ -268,7 +272,7 @@ impl ToolsGenerationService {
                 "#,
             )
             .bind(("id", rid("generation_jobs", job_id)))
-            .bind(("options", options_json))
+            .bind(("options", options_val))
             .bind(("now", now))
             .await?
             .check()?;
@@ -575,6 +579,9 @@ impl ToolsGenerationService {
                 };
 
                 let now = Utc::now();
+                let result_val = serde_json::from_str::<serde_json::Value>(&artifact.json_result)
+                    .ok()
+                    .map(json_to_surreal_value);
                 let _ = self
                     .db
                     .query(
@@ -592,7 +599,7 @@ impl ToolsGenerationService {
                     )
                     .bind(("id", rid("generation_jobs", job.id)))
                     .bind(("title", final_title.clone()))
-                    .bind(("result", artifact.json_result.clone()))
+                    .bind(("result", result_val))
                     .bind(("now", now))
                     .await;
 
@@ -1244,16 +1251,21 @@ METRICS & CUSTOMIZATION:
     }
 
     async fn find_ready_source_ids(&self, notebook_id: Uuid) -> AppResult<Vec<Uuid>> {
+        #[derive(SurrealValue)]
+        struct ReadySourcesRow {
+            ready_sources: Vec<RecordId>,
+        }
+
         let mut res = self
             .db
-            .query(
-                "SELECT VALUE id FROM sources WHERE notebook = $notebook AND status = 'READY' ORDER BY created_at DESC",
-            )
+            .query("SELECT ready_sources FROM ONLY $notebook")
             .bind(("notebook", rid("notebooks", notebook_id)))
             .await?
             .check()?;
-        let rows: Vec<RecordId> = res.take(0)?;
-        rows.iter()
+        let row: Option<ReadySourcesRow> = res.take(0)?;
+        row.map(|r| r.ready_sources)
+            .unwrap_or_default()
+            .iter()
             .map(|r| record_id_to_uuid(r).map_err(Into::into))
             .collect()
     }

@@ -1,8 +1,11 @@
-use crate::db::{record_id_to_i64, record_id_to_string, record_id_to_uuid};
+use crate::db::{
+    extract_message_seq, record_id_to_string, record_id_to_uuid, surreal_value_to_json_string,
+};
 use crate::error::AppError;
+use crate::models::{AgentStep, CitedSource};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use surrealdb::types::{RecordId, SurrealValue};
+use surrealdb::types::{RecordId, SurrealValue, Value};
 use uuid::Uuid;
 
 // ======================== SurrealDB 4 Wire Records ========================
@@ -34,7 +37,7 @@ pub struct DbNotebook {
     pub icon: Option<String>,
     pub title: String,
     pub summary: Option<String>,
-    pub summary_topics: Option<String>,
+    pub summary_topics: Option<Vec<String>>,
     pub version: i64,
     pub last_activity_at: Option<DateTime<Utc>>,
     pub created_at: Option<DateTime<Utc>>,
@@ -159,16 +162,92 @@ pub struct DbConversation {
 }
 
 #[derive(Debug, Clone, SurrealValue)]
+pub struct DbCitedSource {
+    pub id: String,
+    pub document_id: String,
+    pub title: String,
+    pub text: String,
+}
+
+impl From<&CitedSource> for DbCitedSource {
+    fn from(c: &CitedSource) -> Self {
+        Self {
+            id: c.id.clone(),
+            document_id: c.document_id.clone(),
+            title: c.title.clone(),
+            text: c.text.clone(),
+        }
+    }
+}
+
+impl From<DbCitedSource> for CitedSource {
+    fn from(c: DbCitedSource) -> Self {
+        Self {
+            id: c.id,
+            document_id: c.document_id,
+            title: c.title,
+            text: c.text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, SurrealValue)]
+pub struct DbAgentStep {
+    pub id: String,
+    pub r#type: String,
+    pub title: String,
+    pub detail: Option<String>,
+    pub rationale: Option<String>,
+    pub result: Option<String>,
+    pub sources: Option<Vec<String>>,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+}
+
+impl From<&AgentStep> for DbAgentStep {
+    fn from(s: &AgentStep) -> Self {
+        Self {
+            id: s.id.clone(),
+            r#type: s.step_type.clone(),
+            title: s.title.clone(),
+            detail: s.detail.clone(),
+            rationale: s.rationale.clone(),
+            result: s.result.clone(),
+            sources: s.sources.clone(),
+            status: s.status.clone(),
+            duration_ms: s.duration_ms,
+        }
+    }
+}
+
+impl From<DbAgentStep> for AgentStep {
+    fn from(s: DbAgentStep) -> Self {
+        Self {
+            id: s.id,
+            step_type: s.r#type,
+            title: s.title,
+            detail: s.detail,
+            rationale: s.rationale,
+            result: s.result,
+            sources: s.sources,
+            status: s.status,
+            duration_ms: s.duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, SurrealValue)]
 pub struct DbChatMessage {
     pub id: RecordId,
     pub conversation: RecordId,
-    pub parent_id: Option<i64>,
+    pub seq: i64,
+    pub parent: Option<RecordId>,
     pub is_active: bool,
     pub role: String,
     pub content: String,
-    pub selected_source_ids: Option<String>,
-    pub cited_sources: Option<String>,
-    pub thinking_steps: Option<String>,
+    pub selected_sources: Option<Vec<RecordId>>,
+    pub cited_sources: Vec<DbCitedSource>,
+    pub thinking_steps: Vec<DbAgentStep>,
     pub thinking_duration_ms: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
@@ -182,13 +261,29 @@ pub struct DbGenerationJob {
     pub title: String,
     pub has_custom_title: bool,
     pub status: String,
-    pub options: Option<String>,
-    pub result: Option<String>,
+    pub options: Option<Value>,
+    pub result: Option<Value>,
     pub error_message: Option<String>,
     pub version: i64,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, SurrealValue)]
+pub struct DbPracticeStats {
+    pub flashcards_reviewed: i32,
+    pub flashcards_known: i32,
+    pub quiz_questions_answered: i32,
+    pub quiz_questions_correct: i32,
+    pub learning_turns_count: i32,
+}
+
+#[derive(Debug, Clone, SurrealValue)]
+pub struct DbTrackedConcept {
+    pub name: String,
+    pub mastery: String,
+    pub seq: i64,
 }
 
 #[derive(Debug, Clone, SurrealValue)]
@@ -198,14 +293,8 @@ pub struct DbLearningMemory {
     pub enabled: bool,
     pub proficiency_level: String,
     pub learning_goal: Option<String>,
-    pub mastered_concepts: Option<String>,
-    pub struggling_concepts: Option<String>,
     pub study_notes: Option<String>,
-    pub flashcards_reviewed: i32,
-    pub flashcards_known: i32,
-    pub quiz_questions_answered: i32,
-    pub quiz_questions_correct: i32,
-    pub learning_turns_count: i32,
+    pub stats: DbPracticeStats,
     pub version: i64,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
@@ -296,7 +385,7 @@ pub struct NotebookRow {
     pub icon: Option<String>,
     pub title: String,
     pub summary: Option<String>,
-    pub summary_topics: Option<String>,
+    pub summary_topics: Option<Vec<String>>,
     pub version: i64,
     pub last_activity_at: Option<DateTime<Utc>>,
     pub created_at: Option<DateTime<Utc>>,
@@ -616,9 +705,9 @@ pub struct ChatMessageRow {
     pub is_active: bool,
     pub role: String,
     pub content: String,
-    pub selected_source_ids: Option<String>,
-    pub cited_sources: Option<String>,
-    pub thinking_steps: Option<String>,
+    pub selected_source_ids: Vec<Uuid>,
+    pub cited_sources: Vec<CitedSource>,
+    pub thinking_steps: Vec<AgentStep>,
     pub thinking_duration_ms: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
@@ -627,16 +716,23 @@ impl TryFrom<DbChatMessage> for ChatMessageRow {
     type Error = AppError;
 
     fn try_from(r: DbChatMessage) -> Result<Self, Self::Error> {
+        let selected_source_ids = r
+            .selected_sources
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|rid| record_id_to_uuid(rid).ok())
+            .collect();
+
         Ok(Self {
-            id: record_id_to_i64(&r.id)?,
+            id: r.seq,
             conversation_id: record_id_to_string(&r.conversation),
-            parent_id: r.parent_id,
+            parent_id: r.parent.as_ref().map(extract_message_seq).transpose()?,
             is_active: r.is_active,
             role: r.role,
             content: r.content,
-            selected_source_ids: r.selected_source_ids,
-            cited_sources: r.cited_sources,
-            thinking_steps: r.thinking_steps,
+            selected_source_ids,
+            cited_sources: r.cited_sources.into_iter().map(CitedSource::from).collect(),
+            thinking_steps: r.thinking_steps.into_iter().map(AgentStep::from).collect(),
             thinking_duration_ms: r.thinking_duration_ms,
             created_at: r.created_at,
         })
@@ -673,8 +769,8 @@ impl TryFrom<DbGenerationJob> for GenerationJobRow {
             title: r.title,
             has_custom_title: r.has_custom_title,
             status: r.status,
-            options: r.options,
-            result: r.result,
+            options: r.options.and_then(surreal_value_to_json_string),
+            result: r.result.and_then(surreal_value_to_json_string),
             error_message: r.error_message,
             version: r.version,
             created_at: r.created_at,
@@ -690,8 +786,8 @@ pub struct LearningMemoryRow {
     pub enabled: bool,
     pub proficiency_level: String,
     pub learning_goal: Option<String>,
-    pub mastered_concepts: Option<String>,
-    pub struggling_concepts: Option<String>,
+    pub mastered_concepts: Vec<String>,
+    pub struggling_concepts: Vec<String>,
     pub study_notes: Option<String>,
     pub flashcards_reviewed: i32,
     pub flashcards_known: i32,
@@ -703,23 +799,30 @@ pub struct LearningMemoryRow {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-impl TryFrom<DbLearningMemory> for LearningMemoryRow {
-    type Error = AppError;
-
-    fn try_from(r: DbLearningMemory) -> Result<Self, Self::Error> {
+impl LearningMemoryRow {
+    pub fn from_db(r: DbLearningMemory, concepts: Vec<DbTrackedConcept>) -> Result<Self, AppError> {
+        let mut mastered_concepts = Vec::new();
+        let mut struggling_concepts = Vec::new();
+        for c in concepts {
+            if c.mastery == "MASTERED" {
+                mastered_concepts.push(c.name);
+            } else if c.mastery == "STRUGGLING" {
+                struggling_concepts.push(c.name);
+            }
+        }
         Ok(Self {
             notebook_id: record_id_to_uuid(&r.notebook)?,
             enabled: r.enabled,
             proficiency_level: r.proficiency_level,
             learning_goal: r.learning_goal,
-            mastered_concepts: r.mastered_concepts,
-            struggling_concepts: r.struggling_concepts,
+            mastered_concepts,
+            struggling_concepts,
             study_notes: r.study_notes,
-            flashcards_reviewed: r.flashcards_reviewed,
-            flashcards_known: r.flashcards_known,
-            quiz_questions_answered: r.quiz_questions_answered,
-            quiz_questions_correct: r.quiz_questions_correct,
-            learning_turns_count: r.learning_turns_count,
+            flashcards_reviewed: r.stats.flashcards_reviewed,
+            flashcards_known: r.stats.flashcards_known,
+            quiz_questions_answered: r.stats.quiz_questions_answered,
+            quiz_questions_correct: r.stats.quiz_questions_correct,
+            learning_turns_count: r.stats.learning_turns_count,
             version: r.version,
             created_at: r.created_at,
             updated_at: r.updated_at,

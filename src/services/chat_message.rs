@@ -1,11 +1,21 @@
-use crate::db::{rid_i64, rid_str, Db};
+use crate::db::{rid, rid_message, rid_str, Db};
 use crate::error::{AppError, AppResult};
-use crate::models::{AgentStep, ChatMessageRow, CitedSource, DbChatMessage};
+use crate::models::{
+    AgentStep, ChatMessageRow, CitedSource, DbAgentStep, DbChatMessage, DbCitedSource,
+};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use surrealdb::types::{RecordId, SurrealValue};
 use uuid::Uuid;
 
 const MAX_STORED_CITATION_CHARS: usize = 500;
+
+#[derive(Debug, Clone, SurrealValue)]
+struct CitationEdgeInput {
+    chunk: RecordId,
+    source: RecordId,
+    rank: i32,
+}
 
 #[derive(Debug, Clone)]
 pub struct SavedTurn {
@@ -38,35 +48,44 @@ impl ChatMessageService {
         user_content: &str,
         selected_source_ids: Option<&[Uuid]>,
     ) -> AppResult<ChatMessageRow> {
-        let selected_json = selected_source_ids.map(|ids| {
-            let strs: Vec<String> = ids.iter().map(Uuid::to_string).collect();
-            serde_json::to_string(&strs).unwrap_or_default()
-        });
+        let selected_rids: Vec<RecordId> = selected_source_ids
+            .unwrap_or(&[])
+            .iter()
+            .map(|id| rid("sources", *id))
+            .collect();
         let now = Utc::now();
         let conv_rid = rid_str("conversations", conversation_id);
+        let parent_rid = parent_id.map(|pid| rid_message(conversation_id, pid));
 
-        let deactivate_clause = if parent_id.is_some() {
-            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id = $parent_id AND is_active = true RETURN NONE;"
+        let deactivate_clause = if parent_rid.is_some() {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent = $parent AND is_active = true RETURN NONE;"
         } else {
-            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id IS NONE AND is_active = true RETURN NONE;"
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent IS NONE AND is_active = true RETURN NONE;"
         };
 
         let sql = format!(
             r#"
             BEGIN TRANSACTION;
             {deactivate_clause}
-            LET $next_id = sequence::nextval('messages_seq');
-            LET $created = (CREATE ONLY type::record('messages', $next_id) CONTENT {{
-                conversation: $conv,
-                parent_id: $parent_id,
+            LET $next_seq = sequence::nextval('messages_seq');
+            LET $msg_id = type::record('messages', [$conv, $next_seq]);
+            LET $created = (CREATE ONLY $msg_id CONTENT {{
+                parent: $parent,
                 is_active: true,
                 role: 'USER',
                 content: $content,
-                selected_source_ids: $selected_source_ids,
+                cited_sources: [],
+                thinking_steps: [],
+                thinking_duration_ms: NONE,
                 created_at: $created_at
             }});
+            FOR $src IN $selected_sources {{
+                IF record::exists($src) {{
+                    RELATE $created->scoped_to->$src;
+                }};
+            }};
             COMMIT TRANSACTION;
-            RETURN $created;
+            SELECT *, ->scoped_to->sources AS selected_sources FROM ONLY $created;
             "#
         );
 
@@ -74,9 +93,9 @@ impl ChatMessageService {
             .db
             .query(sql)
             .bind(("conv", conv_rid))
-            .bind(("parent_id", parent_id))
+            .bind(("parent", parent_rid))
             .bind(("content", user_content.to_string()))
-            .bind(("selected_source_ids", selected_json))
+            .bind(("selected_sources", selected_rids))
             .bind(("created_at", now))
             .await?
             .check()?;
@@ -98,29 +117,28 @@ impl ChatMessageService {
         thinking_duration_ms: i64,
     ) -> AppResult<ChatMessageRow> {
         let truncated = truncate_for_storage(cited_sources);
-        let cited_json = serde_json::to_string(&truncated).ok();
-        let steps_json = if thinking_steps.is_empty() {
-            None
-        } else {
-            serde_json::to_string(thinking_steps).ok()
-        };
+        let db_cited: Vec<DbCitedSource> = truncated.iter().map(DbCitedSource::from).collect();
+        let db_steps: Vec<DbAgentStep> = thinking_steps.iter().map(DbAgentStep::from).collect();
+        let citation_edges = build_citation_edges(&truncated);
+
         let now = Utc::now();
         let conv_rid = rid_str("conversations", conversation_id);
+        let parent_rid = parent_id.map(|pid| rid_message(conversation_id, pid));
 
-        let deactivate_clause = if parent_id.is_some() {
-            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id = $parent_id AND is_active = true RETURN NONE;"
+        let deactivate_clause = if parent_rid.is_some() {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent = $parent AND is_active = true RETURN NONE;"
         } else {
-            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id IS NONE AND is_active = true RETURN NONE;"
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent IS NONE AND is_active = true RETURN NONE;"
         };
 
         let sql = format!(
             r#"
             BEGIN TRANSACTION;
             {deactivate_clause}
-            LET $next_id = sequence::nextval('messages_seq');
-            LET $created = (CREATE ONLY type::record('messages', $next_id) CONTENT {{
-                conversation: $conv,
-                parent_id: $parent_id,
+            LET $next_seq = sequence::nextval('messages_seq');
+            LET $msg_id = type::record('messages', [$conv, $next_seq]);
+            LET $created = (CREATE ONLY $msg_id CONTENT {{
+                parent: $parent,
                 is_active: true,
                 role: 'ASSISTANT',
                 content: $content,
@@ -129,8 +147,13 @@ impl ChatMessageService {
                 thinking_duration_ms: $thinking_duration_ms,
                 created_at: $created_at
             }});
+            FOR $edge IN $citation_edges {{
+                IF record::exists($edge.chunk) AND record::exists($edge.source) {{
+                    RELATE $created->cited->($edge.chunk) SET source = $edge.source, rank = $edge.rank;
+                }};
+            }};
             COMMIT TRANSACTION;
-            RETURN $created;
+            SELECT *, ->scoped_to->sources AS selected_sources FROM ONLY $created;
             "#
         );
 
@@ -138,11 +161,12 @@ impl ChatMessageService {
             .db
             .query(sql)
             .bind(("conv", conv_rid))
-            .bind(("parent_id", parent_id))
+            .bind(("parent", parent_rid))
             .bind(("content", assistant_content.to_string()))
-            .bind(("cited_sources", cited_json))
-            .bind(("thinking_steps", steps_json))
+            .bind(("cited_sources", db_cited))
+            .bind(("thinking_steps", db_steps))
             .bind(("thinking_duration_ms", Some(thinking_duration_ms)))
+            .bind(("citation_edges", citation_edges))
             .bind(("created_at", now))
             .await?
             .check()?;
@@ -243,9 +267,8 @@ impl ChatMessageService {
     ) -> AppResult<Option<ChatMessageRow>> {
         let mut res = self
             .db
-            .query("SELECT * FROM ONLY $id WHERE conversation = $conv")
-            .bind(("id", rid_i64("messages", message_id)))
-            .bind(("conv", rid_str("conversations", conversation_id)))
+            .query("SELECT *, ->scoped_to->sources AS selected_sources FROM ONLY $id")
+            .bind(("id", rid_message(conversation_id, message_id)))
             .await?
             .check()?;
         let row: Option<DbChatMessage> = res.take(0)?;
@@ -268,14 +291,15 @@ impl ChatMessageService {
             .db
             .query(
                 r#"
-                SELECT * FROM messages
-                WHERE conversation = $conv AND role = 'USER' AND id < $before_id
-                ORDER BY id DESC
+                SELECT *, ->scoped_to->sources AS selected_sources
+                FROM messages
+                WHERE conversation = $conv AND role = 'USER' AND seq < $before_seq
+                ORDER BY seq DESC
                 LIMIT 1
                 "#,
             )
             .bind(("conv", rid_str("conversations", conversation_id)))
-            .bind(("before_id", rid_i64("messages", assistant_message.id)))
+            .bind(("before_seq", assistant_message.id))
             .await?
             .check()?;
 
@@ -390,19 +414,20 @@ impl ChatMessageService {
             return Ok(None);
         };
 
-        let deactivate_clause = if target.parent_id.is_some() {
-            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id = $parent_id AND is_active = true RETURN NONE;"
+        let parent_rid = target.parent_id.map(|pid| rid_message(conversation_id, pid));
+        let deactivate_clause = if parent_rid.is_some() {
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent = $parent AND is_active = true RETURN NONE;"
         } else {
-            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent_id IS NONE AND is_active = true RETURN NONE;"
+            "UPDATE messages SET is_active = false WHERE conversation = $conv AND parent IS NONE AND is_active = true RETURN NONE;"
         };
 
         let sql = format!(
             r#"
             BEGIN TRANSACTION;
             {deactivate_clause}
-            LET $updated = (UPDATE ONLY $id SET is_active = true WHERE conversation = $conv RETURN AFTER);
+            LET $updated = (UPDATE ONLY $id SET is_active = true RETURN AFTER);
             COMMIT TRANSACTION;
-            RETURN $updated;
+            SELECT *, ->scoped_to->sources AS selected_sources FROM ONLY $updated;
             "#
         );
 
@@ -410,8 +435,8 @@ impl ChatMessageService {
             .db
             .query(sql)
             .bind(("conv", rid_str("conversations", conversation_id)))
-            .bind(("parent_id", target.parent_id))
-            .bind(("id", rid_i64("messages", message_id)))
+            .bind(("parent", parent_rid))
+            .bind(("id", rid_message(conversation_id, message_id)))
             .await?
             .check()?;
 
@@ -430,9 +455,12 @@ impl ChatMessageService {
     }
 
     async fn find_all_ordered(&self, conversation_id: &str) -> AppResult<Vec<ChatMessageRow>> {
+        // KeyRangeScan over named array record ID `[conversation, seq]`
         let mut res = self
             .db
-            .query("SELECT * FROM messages WHERE conversation = $conv ORDER BY id ASC")
+            .query(
+                "SELECT *, ->scoped_to->sources AS selected_sources FROM messages WHERE conversation = $conv ORDER BY seq ASC",
+            )
             .bind(("conv", rid_str("conversations", conversation_id)))
             .await?
             .check()?;
@@ -459,36 +487,23 @@ fn truncate_for_storage(cited_sources: &[CitedSource]) -> Vec<CitedSource> {
         .collect()
 }
 
-pub fn deserialize_selected_source_ids(message: &ChatMessageRow) -> Vec<String> {
-    message
-        .selected_source_ids
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .unwrap_or_default()
-}
-
-pub fn deserialize_selected_source_uuids(message: &ChatMessageRow) -> Vec<Uuid> {
-    deserialize_selected_source_ids(message)
-        .into_iter()
-        .filter_map(|s| Uuid::parse_str(&s).ok())
-        .collect()
-}
-
-pub fn deserialize_cited_sources(message: &ChatMessageRow) -> Vec<CitedSource> {
-    message
-        .cited_sources
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| serde_json::from_str::<Vec<CitedSource>>(s).ok())
-        .unwrap_or_default()
-}
-
-pub fn deserialize_thinking_steps(message: &ChatMessageRow) -> Vec<AgentStep> {
-    message
-        .thinking_steps
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| serde_json::from_str::<Vec<AgentStep>>(s).ok())
-        .unwrap_or_default()
+fn build_citation_edges(cited_sources: &[CitedSource]) -> Vec<CitationEdgeInput> {
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
+    for (rank, c) in cited_sources.iter().enumerate() {
+        let Ok(chunk_uuid) = Uuid::parse_str(c.id.trim()) else {
+            continue;
+        };
+        let Ok(source_uuid) = Uuid::parse_str(c.document_id.trim()) else {
+            continue;
+        };
+        if seen.insert(chunk_uuid) {
+            edges.push(CitationEdgeInput {
+                chunk: rid("source_chunks", chunk_uuid),
+                source: rid("sources", source_uuid),
+                rank: rank as i32,
+            });
+        }
+    }
+    edges
 }

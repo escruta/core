@@ -2795,3 +2795,244 @@ fn extract_conversation_id_from_sse(sse_body: &str) -> String {
     }
     panic!("conversationId not found in SSE body: {sse_body}");
 }
+
+#[tokio::test]
+async fn surrealdb4_native_graph_materialized_and_composite_ids() {
+    let env = setup_test_env().await;
+    let (_, token) = register_user(&env, "Graph Native Tester").await;
+
+    // 1. Create notebook & text source
+    let (_, nb_body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Graph Native Notebook" })),
+    )
+    .await;
+    let nb_id = serde_json::from_str::<Value>(&nb_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nb_uuid = Uuid::parse_str(&nb_id).unwrap();
+
+    let (_, src_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "SurrealDB Graph Source",
+            "content": "SurrealDB 4 provides native graph edges, MATERIALIZE INTO references, and composite named record IDs."
+        })),
+    )
+    .await;
+    let src_id = serde_json::from_str::<Value>(&src_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let src_uuid = Uuid::parse_str(&src_id).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, sb) = send_json(
+            &env.app,
+            Method::GET,
+            &format!("/notebooks/{nb_id}/sources/{src_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        if serde_json::from_str::<Value>(&sb).unwrap()["status"] == "READY" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Verify MATERIALIZE INTO notebooks.ready_sources automatically contains the READY source
+    let mut mat_res = env
+        .state
+        .db
+        .query("SELECT VALUE ready_sources FROM ONLY $nb")
+        .bind(("nb", escruta_core::db::rid("notebooks", nb_uuid)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let materialized: Vec<surrealdb::types::RecordId> = mat_res.take(0).unwrap();
+    assert_eq!(materialized.len(), 1);
+    assert_eq!(
+        materialized[0],
+        escruta_core::db::rid("sources", src_uuid)
+    );
+
+    // 2. Chat with selectedSourceIds and a search tool call -> verify scoped_to, cited edges, and composite IDs
+    env.ai.clear();
+    env.ai.push_complete(AiCompletionResponse {
+        content: String::new(),
+        reasoning_content: None,
+        tool_calls: vec![AiToolCall {
+            id: "call_search".to_string(),
+            call_type: "function".to_string(),
+            function: AiFunctionCall {
+                name: "searchSources".to_string(),
+                arguments: json!({ "query": "SurrealDB 4 native graph" }).to_string(),
+            },
+        }],
+    });
+    env.ai.push_complete(AiCompletionResponse {
+        content: "SurrealDB 4 supports native graph edges.".to_string(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    });
+
+    let (status, chat_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/chat"),
+        Some(&token),
+        Some(json!({
+            "userInput": "What does SurrealDB 4 provide?",
+            "selectedSourceIds": [src_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let conv_id = serde_json::from_str::<Value>(&chat_body).unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify graph traversal: user message ->scoped_to->sources, assistant message ->cited->source_chunks
+    let mut graph_res = env
+        .state
+        .db
+        .query(
+            r#"
+            SELECT VALUE ->scoped_to->sources FROM messages WHERE conversation = $conv AND role = 'USER';
+            SELECT VALUE ->cited->source_chunks FROM messages WHERE conversation = $conv AND role = 'ASSISTANT';
+            SELECT VALUE seq FROM messages WHERE conversation = $conv ORDER BY seq ASC;
+            "#,
+        )
+        .bind(("conv", escruta_core::db::rid_str("conversations", &conv_id)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let scoped_lists: Vec<Vec<surrealdb::types::RecordId>> = graph_res.take(0).unwrap();
+    assert_eq!(scoped_lists.len(), 1);
+    assert_eq!(scoped_lists[0], vec![escruta_core::db::rid("sources", src_uuid)]);
+
+    let cited_lists: Vec<Vec<surrealdb::types::RecordId>> = graph_res.take(1).unwrap();
+    assert_eq!(cited_lists.len(), 1);
+    assert_eq!(cited_lists[0].len(), 1);
+
+    let seqs: Vec<i64> = graph_res.take(2).unwrap();
+    assert_eq!(seqs.len(), 2);
+    assert!(seqs[0] < seqs[1]);
+
+    // 3. Verify generation_jobs stores result & options as native SurrealDB objects (queryable subfields!)
+    let deck = FlashcardsResponse {
+        title: "SurrealDB 4 Native".to_string(),
+        flashcards: vec![Flashcard {
+            front: "What is MATERIALIZE INTO?".to_string(),
+            back: "Maintains incoming references automatically".to_string(),
+        }],
+    };
+    env.ai.clear();
+    env.ai.push_complete(AiCompletionResponse {
+        content: serde_json::to_string(&deck).unwrap(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    });
+    let (status, gen_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/tools/generate"),
+        Some(&token),
+        Some(json!({ "type": "FLASHCARDS" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job_id = serde_json::from_str::<Value>(&gen_body).unwrap()["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let job_uuid = Uuid::parse_str(&job_id).unwrap();
+    await_tool_job(&env, &token, &nb_id, &job_id).await;
+
+    let mut job_field_res = env
+        .state
+        .db
+        .query("SELECT VALUE result.flashcards[0].front FROM ONLY $job")
+        .bind(("job", escruta_core::db::rid("generation_jobs", job_uuid)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let first_front: Option<String> = job_field_res.take(0).unwrap();
+    assert_eq!(first_front.as_deref(), Some("What is MATERIALIZE INTO?"));
+
+    // 4. Verify learning memory concept graph (tracks_concept -> concepts)
+    let (status, _) = send_json(
+        &env.app,
+        Method::PUT,
+        &format!("/notebooks/{nb_id}/learning-memory"),
+        Some(&token),
+        Some(json!({
+            "masteredConcepts": ["Graph Edges"],
+            "strugglingConcepts": ["Composite Record IDs"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut concept_res = env
+        .state
+        .db
+        .query(
+            "SELECT VALUE ->(tracks_concept WHERE mastery = 'MASTERED')->concepts.name FROM ONLY $mem",
+        )
+        .bind((
+            "mem",
+            escruta_core::db::rid("notebook_learning_memories", nb_uuid),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let mastered_names: Vec<String> = concept_res.take(0).unwrap();
+    assert_eq!(mastered_names, vec!["Graph Edges".to_string()]);
+
+    // 5. Delete user -> verify cascade_delete_messages and graph/concept cleanup
+    let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let mut cleanup_res = env
+        .state
+        .db
+        .query(
+            r#"
+            SELECT * FROM messages WHERE conversation = $conv;
+            SELECT * FROM concepts WHERE notebook = $nb;
+            SELECT * FROM tracks_concept WHERE in = $mem;
+            "#,
+        )
+        .bind(("conv", escruta_core::db::rid_str("conversations", &conv_id)))
+        .bind(("nb", escruta_core::db::rid("notebooks", nb_uuid)))
+        .bind((
+            "mem",
+            escruta_core::db::rid("notebook_learning_memories", nb_uuid),
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let rem_msgs: Vec<surrealdb::types::Value> = cleanup_res.take(0).unwrap();
+    let rem_concepts: Vec<surrealdb::types::Value> = cleanup_res.take(1).unwrap();
+    let rem_edges: Vec<surrealdb::types::Value> = cleanup_res.take(2).unwrap();
+    assert!(rem_msgs.is_empty(), "messages must cascade-delete via conversation delete event");
+    assert!(rem_concepts.is_empty(), "concepts must cascade-delete with notebook");
+    assert!(rem_edges.is_empty(), "tracks_concept edges must cascade-delete");
+}

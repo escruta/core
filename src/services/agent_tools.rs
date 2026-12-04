@@ -1099,12 +1099,8 @@ impl NotebookAgentToolset {
                     Some(Vec::new()),
                 );
                 let mut sb = format!("Notebook summary:\n{}", summary.trim());
-                if let Some(topics) = nb
-                    .summary_topics
-                    .as_deref()
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    sb.push_str(&format!("\n\nMain topics: {topics}"));
+                if let Some(topics) = nb.summary_topics.as_ref().filter(|t| !t.is_empty()) {
+                    sb.push_str(&format!("\n\nMain topics: {}", topics.join(", ")));
                 }
                 return sb;
             }

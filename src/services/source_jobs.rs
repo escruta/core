@@ -734,11 +734,7 @@ impl SourceJobService {
         }
 
         let summary_dto = self.summarize_notebook(&context).await?;
-        let topics_json = if summary_dto.topics.is_empty() {
-            None
-        } else {
-            serde_json::to_string(&summary_dto.topics).ok()
-        };
+        let topics_opt: Option<Vec<String>> = (!summary_dto.topics.is_empty()).then_some(summary_dto.topics);
 
         self.db
             .query(
@@ -752,7 +748,7 @@ impl SourceJobService {
             )
             .bind(("id", rid("notebooks", notebook_id)))
             .bind(("summary", summary_dto.summary.clone()))
-            .bind(("topics", topics_json))
+            .bind(("topics", topics_opt))
             .await?
             .check()?;
 

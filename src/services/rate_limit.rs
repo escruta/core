@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::db::{rid_str, Db};
+use crate::db::{rid_rate_limit, Db};
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
 use rand::Rng;
@@ -50,7 +50,6 @@ impl RateLimitService {
         let expires_at =
             DateTime::from_timestamp(window_end_secs, 0).unwrap_or_else(Utc::now);
 
-        let record_key = format!("{bucket}:{key}:{window_id}");
         // Opportunistically prune expired buckets inline ~1% of active requests so
         // idle SurrealDB Earth instances scale to zero with no background timers.
         let should_prune = rand::rng().random_range(0u32..100) == 0;
@@ -74,7 +73,7 @@ impl RateLimitService {
         let res = self
             .db
             .query(sql)
-            .bind(("id", rid_str("rate_limits", &record_key)))
+            .bind(("id", rid_rate_limit(bucket, key, window_id)))
             .bind(("expires_at", expires_at))
             .await;
 

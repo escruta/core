@@ -10,7 +10,6 @@ use crate::models::{
 use crate::services::agent_tools::NotebookAgentToolset;
 use crate::services::agent_trace::AgentTraceRecorder;
 use crate::services::ai::{AiCompletionRequest, AiMessage, AiStreamChunk};
-use crate::services::chat_message::deserialize_selected_source_uuids;
 use crate::services::retrieval::RetrievedDocument;
 use crate::services::think_parser::ThinkTagStreamParser;
 use crate::services::touch_notebook_last_activity;
@@ -206,12 +205,7 @@ async fn get_summary(
         })));
     }
 
-    let topics = nb
-        .summary_topics
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .unwrap_or_default();
+    let topics = nb.summary_topics.unwrap_or_default();
 
     Ok(Ok(Json(NotebookSummaryDTO { summary, topics })))
 }
@@ -1239,17 +1233,17 @@ async fn resolve_scoped_sources(
     let mut res = db
         .query(
             r#"
+            LET $ready = (SELECT VALUE ready_sources FROM ONLY $notebook) ?? [];
             SELECT id, notebook, source_group, icon, title, is_converted_by_ai,
                    link, status, source_type, created_at, updated_at
-            FROM sources
-            WHERE notebook = $notebook
-            ORDER BY created_at DESC
+            FROM $ready
+            ORDER BY created_at DESC;
             "#,
         )
         .bind(("notebook", rid("notebooks", notebook_id)))
         .await?
         .check()?;
-    let db_rows: Vec<DbSourceSummary> = res.take(0)?;
+    let db_rows: Vec<DbSourceSummary> = res.take(1)?;
     let rows: Vec<SourceSummaryRow> = db_rows
         .into_iter()
         .map(SourceSummaryRow::try_from)
@@ -1307,7 +1301,7 @@ fn resolve_message_selected_sources(
     if let Some(ids) = requested.as_ref().filter(|v| !v.is_empty()) {
         ids.clone()
     } else {
-        deserialize_selected_source_uuids(fallback)
+        fallback.selected_source_ids.clone()
     }
 }
 

@@ -1,8 +1,9 @@
 use crate::db::{record_id_to_uuid, rid, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DbLearningMemory, LearningMemoryDTO, LearningMemoryRow, LearningMemoryUpdateDTO,
-    LearningSignalRequest, PracticeStats, ProficiencyLevel, SignalOutcome, SignalSource,
+    DbLearningMemory, DbPracticeStats, DbTrackedConcept, LearningMemoryDTO, LearningMemoryRow,
+    LearningMemoryUpdateDTO, LearningSignalRequest, PracticeStats, ProficiencyLevel, SignalOutcome,
+    SignalSource,
 };
 use crate::services::realtime::RealtimeService;
 use axum::http::StatusCode;
@@ -10,7 +11,7 @@ use chrono::Utc;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use surrealdb::types::RecordId;
+use surrealdb::types::{RecordId, SurrealValue};
 use uuid::Uuid;
 
 pub const MAX_CONCEPTS_PER_LIST: usize = 25;
@@ -21,6 +22,13 @@ pub const MAX_NOTES_LENGTH: usize = 1500;
 static LEADING_BULLETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[-*•\s]+").unwrap());
 static SURROUNDING_QUOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["']|["']$"#).unwrap());
 static MULTI_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+
+#[derive(Debug, Clone, SurrealValue)]
+struct ConceptEdgeInput {
+    name: String,
+    norm: String,
+    mastery: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct MemoryToolQueryResult {
@@ -103,11 +111,11 @@ impl LearningMemoryService {
 
         let mut mastered = match &update.mastered_concepts {
             Some(list) => normalize_concept_list(Some(list)),
-            None => deserialize_concepts(memory.mastered_concepts.as_deref()),
+            None => memory.mastered_concepts.clone(),
         };
         let mut struggling = match &update.struggling_concepts {
             Some(list) => normalize_concept_list(Some(list)),
-            None => deserialize_concepts(memory.struggling_concepts.as_deref()),
+            None => memory.struggling_concepts.clone(),
         };
 
         if update.mastered_concepts.is_some() || update.struggling_concepts.is_some() {
@@ -116,11 +124,11 @@ impl LearningMemoryService {
             } else {
                 mastered = remove_matching(&mastered, &struggling);
             }
-            memory.mastered_concepts = serialize_concepts(&mastered);
-            memory.struggling_concepts = serialize_concepts(&struggling);
+            memory.mastered_concepts = mastered;
+            memory.struggling_concepts = struggling;
         }
 
-        let saved = self.save_row(&memory).await?;
+        let saved = self.save_row(&memory, None).await?;
         let dto = row_to_dto(&saved);
         self.publish_event(notebook_id, &dto).await;
         Ok(dto)
@@ -133,32 +141,35 @@ impl LearningMemoryService {
     ) -> AppResult<LearningMemoryDTO> {
         let existing = self.find_row(notebook_id).await?;
         if let Some(ref row) = existing
-            && !row.enabled {
-                return Ok(row_to_dto(row));
-            }
+            && !row.enabled
+        {
+            return Ok(row_to_dto(row));
+        }
         let mut memory = match existing {
             Some(r) => r,
             None => self.get_or_create_row(notebook_id).await?,
         };
 
-        match signal.source {
+        let signal_source_str = match signal.source {
             SignalSource::Flashcard => {
                 memory.flashcards_reviewed += 1;
                 if signal.outcome == SignalOutcome::Mastered {
                     memory.flashcards_known += 1;
                 }
+                "FLASHCARD"
             }
             SignalSource::Questionnaire => {
                 memory.quiz_questions_answered += 1;
                 if signal.outcome == SignalOutcome::Mastered {
                     memory.quiz_questions_correct += 1;
                 }
+                "QUESTIONNAIRE"
             }
-        }
+        };
 
         if let Some(concept) = normalize_concept(&signal.topic) {
-            let mut mastered = deserialize_concepts(memory.mastered_concepts.as_deref());
-            let mut struggling = deserialize_concepts(memory.struggling_concepts.as_deref());
+            let mut mastered = memory.mastered_concepts.clone();
+            let mut struggling = memory.struggling_concepts.clone();
 
             if signal.outcome == SignalOutcome::Mastered {
                 struggling = remove_matching(&struggling, std::slice::from_ref(&concept));
@@ -168,11 +179,11 @@ impl LearningMemoryService {
                 struggling = merge_concepts(&struggling, std::slice::from_ref(&concept));
             }
 
-            memory.mastered_concepts = serialize_concepts(&mastered);
-            memory.struggling_concepts = serialize_concepts(&struggling);
+            memory.mastered_concepts = mastered;
+            memory.struggling_concepts = struggling;
         }
 
-        let saved = self.save_row(&memory).await?;
+        let saved = self.save_row(&memory, Some(signal_source_str)).await?;
         let dto = row_to_dto(&saved);
         self.publish_event(notebook_id, &dto).await;
         Ok(dto)
@@ -187,9 +198,10 @@ impl LearningMemoryService {
     ) -> AppResult<LearningMemoryDTO> {
         let existing = self.find_row(notebook_id).await?;
         if let Some(ref row) = existing
-            && !row.enabled {
-                return Ok(row_to_dto(row));
-            }
+            && !row.enabled
+        {
+            return Ok(row_to_dto(row));
+        }
         let mut memory = match existing {
             Some(r) => r,
             None => self.get_or_create_row(notebook_id).await?,
@@ -198,8 +210,8 @@ impl LearningMemoryService {
         let normalized_mastered = normalize_concept_list(mastered_to_add);
         let normalized_struggling = normalize_concept_list(struggling_to_add);
 
-        let mut mastered = deserialize_concepts(memory.mastered_concepts.as_deref());
-        let mut struggling = deserialize_concepts(memory.struggling_concepts.as_deref());
+        let mut mastered = memory.mastered_concepts.clone();
+        let mut struggling = memory.struggling_concepts.clone();
 
         if !normalized_mastered.is_empty() {
             struggling = remove_matching(&struggling, &normalized_mastered);
@@ -210,8 +222,8 @@ impl LearningMemoryService {
             struggling = merge_concepts(&struggling, &normalized_struggling);
         }
 
-        memory.mastered_concepts = serialize_concepts(&mastered);
-        memory.struggling_concepts = serialize_concepts(&struggling);
+        memory.mastered_concepts = mastered;
+        memory.struggling_concepts = struggling;
 
         if let Some(clean_note) = normalize_optional_text(observed_note, 300) {
             memory.study_notes = Some(append_study_note(
@@ -220,7 +232,7 @@ impl LearningMemoryService {
             ));
         }
 
-        let saved = self.save_row(&memory).await?;
+        let saved = self.save_row(&memory, None).await?;
         let dto = row_to_dto(&saved);
         self.publish_event(notebook_id, &dto).await;
         Ok(dto)
@@ -229,9 +241,10 @@ impl LearningMemoryService {
     pub async fn record_learning_turn(&self, notebook_id: Uuid) -> AppResult<()> {
         let existing = self.find_row(notebook_id).await?;
         if let Some(ref row) = existing
-            && !row.enabled {
-                return Ok(());
-            }
+            && !row.enabled
+        {
+            return Ok(());
+        }
         let mut memory = match existing {
             Some(r) => r,
             None => {
@@ -243,7 +256,7 @@ impl LearningMemoryService {
         };
 
         memory.learning_turns_count += 1;
-        let saved = self.save_row(&memory).await?;
+        let saved = self.save_row(&memory, None).await?;
         let dto = row_to_dto(&saved);
         self.publish_event(notebook_id, &dto).await;
         Ok(())
@@ -261,8 +274,16 @@ impl LearningMemoryService {
             .unwrap_or(true);
 
         self.db
-            .query("DELETE $id RETURN NONE")
+            .query(
+                r#"
+                BEGIN TRANSACTION;
+                DELETE $id RETURN NONE;
+                DELETE FROM concepts WHERE notebook = $notebook RETURN NONE;
+                COMMIT TRANSACTION;
+                "#,
+            )
             .bind(("id", rid("notebook_learning_memories", notebook_id)))
+            .bind(("notebook", rid("notebooks", notebook_id)))
             .await?
             .check()?;
 
@@ -287,7 +308,7 @@ impl LearningMemoryService {
         if !currently_enabled {
             let mut disabled_record = self.get_or_create_row(notebook_id).await?;
             disabled_record.enabled = false;
-            let saved = self.save_row(&disabled_record).await?;
+            let saved = self.save_row(&disabled_record, None).await?;
             empty = row_to_dto(&saved);
         }
 
@@ -335,12 +356,13 @@ impl LearningMemoryService {
         topic: Option<&str>,
     ) -> MemoryToolQueryResult {
         if let Ok(Some(row)) = self.find_row(notebook_id).await
-            && !row.enabled {
-                return MemoryToolQueryResult {
-                    content: "Learning memory is currently paused for this notebook.".to_string(),
-                    step_summary: "Memory paused".to_string(),
-                };
-            }
+            && !row.enabled
+        {
+            return MemoryToolQueryResult {
+                content: "Learning memory is currently paused for this notebook.".to_string(),
+                step_summary: "Memory paused".to_string(),
+            };
+        }
 
         let Some(snapshot) = self.load_enabled_snapshot(notebook_id, MAX_NOTES_LENGTH).await else {
             return MemoryToolQueryResult {
@@ -511,8 +533,8 @@ impl LearningMemoryService {
         if !memory.enabled {
             return None;
         }
-        let mastered = deserialize_concepts(memory.mastered_concepts.as_deref());
-        let struggling = deserialize_concepts(memory.struggling_concepts.as_deref());
+        let mastered = memory.mastered_concepts.clone();
+        let struggling = memory.struggling_concepts.clone();
         let goal = normalize_optional_text(memory.learning_goal.as_deref(), MAX_GOAL_LENGTH);
         let notes = normalize_optional_text(memory.study_notes.as_deref(), max_notes_length);
         let level = ProficiencyLevel::from_db_str(&memory.proficiency_level);
@@ -538,14 +560,24 @@ impl LearningMemoryService {
     }
 
     async fn find_row(&self, notebook_id: Uuid) -> AppResult<Option<LearningMemoryRow>> {
+        let mem_rid = rid("notebook_learning_memories", notebook_id);
         let mut res = self
             .db
-            .query("SELECT * FROM ONLY $id")
-            .bind(("id", rid("notebook_learning_memories", notebook_id)))
+            .query(
+                r#"
+                SELECT * FROM ONLY $id;
+                SELECT out.name AS name, mastery, seq FROM tracks_concept WHERE in = $id ORDER BY seq ASC;
+                "#,
+            )
+            .bind(("id", mem_rid))
             .await?
             .check()?;
         let row: Option<DbLearningMemory> = res.take(0)?;
-        row.map(LearningMemoryRow::try_from).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let concepts: Vec<DbTrackedConcept> = res.take(1)?;
+        Ok(Some(LearningMemoryRow::from_db(row, concepts)?))
     }
 
     async fn get_or_create_row(&self, notebook_id: Uuid) -> AppResult<LearningMemoryRow> {
@@ -562,8 +594,8 @@ impl LearningMemoryService {
             enabled: true,
             proficiency_level: ProficiencyLevel::Auto.as_db_str().to_string(),
             learning_goal: None,
-            mastered_concepts: None,
-            struggling_concepts: None,
+            mastered_concepts: Vec::new(),
+            struggling_concepts: Vec::new(),
             study_notes: None,
             flashcards_reviewed: 0,
             flashcards_known: 0,
@@ -576,56 +608,104 @@ impl LearningMemoryService {
         })
     }
 
-    async fn save_row(&self, row: &LearningMemoryRow) -> AppResult<LearningMemoryRow> {
+    async fn save_row(
+        &self,
+        row: &LearningMemoryRow,
+        last_source: Option<&str>,
+    ) -> AppResult<LearningMemoryRow> {
         let now = Utc::now();
         let created_at = row.created_at.unwrap_or(now);
+        let mem_rid = rid("notebook_learning_memories", row.notebook_id);
+        let nb_rid = rid("notebooks", row.notebook_id);
+
+        let stats = DbPracticeStats {
+            flashcards_reviewed: row.flashcards_reviewed,
+            flashcards_known: row.flashcards_known,
+            quiz_questions_answered: row.quiz_questions_answered,
+            quiz_questions_correct: row.quiz_questions_correct,
+            learning_turns_count: row.learning_turns_count,
+        };
+
+        let mut concept_edges = Vec::with_capacity(
+            row.mastered_concepts.len() + row.struggling_concepts.len(),
+        );
+        for name in &row.mastered_concepts {
+            concept_edges.push(ConceptEdgeInput {
+                name: name.clone(),
+                norm: name.to_lowercase(),
+                mastery: "MASTERED".to_string(),
+            });
+        }
+        for name in &row.struggling_concepts {
+            concept_edges.push(ConceptEdgeInput {
+                name: name.clone(),
+                norm: name.to_lowercase(),
+                mastery: "STRUGGLING".to_string(),
+            });
+        }
 
         let mut res = self
             .db
             .query(
                 r#"
-                UPSERT ONLY $id SET
+                BEGIN TRANSACTION;
+                LET $saved = (UPSERT ONLY $id SET
                     notebook = $notebook,
                     enabled = $enabled,
                     proficiency_level = $proficiency_level,
                     learning_goal = $learning_goal,
-                    mastered_concepts = $mastered_concepts,
-                    struggling_concepts = $struggling_concepts,
                     study_notes = $study_notes,
-                    flashcards_reviewed = $flashcards_reviewed,
-                    flashcards_known = $flashcards_known,
-                    quiz_questions_answered = $quiz_questions_answered,
-                    quiz_questions_correct = $quiz_questions_correct,
-                    learning_turns_count = $learning_turns_count,
+                    stats = $stats,
                     version = (version ?? -1) + 1,
                     created_at = created_at ?? $created_at,
                     updated_at = $updated_at
-                RETURN AFTER
+                RETURN AFTER);
+                DELETE tracks_concept WHERE in = $id RETURN NONE;
+                FOR $c IN $concept_edges {
+                    LET $existing = (SELECT VALUE id FROM concepts WHERE notebook = $notebook AND normalized_name = $c.norm LIMIT 1)[0];
+                    LET $concept_id = IF $existing != NONE {
+                        $existing
+                    } ELSE {
+                        (CREATE ONLY concepts CONTENT {
+                            notebook: $notebook,
+                            name: $c.name,
+                            normalized_name: $c.norm
+                        } RETURN VALUE id)
+                    };
+                    UPDATE $concept_id SET name = $c.name RETURN NONE;
+                    LET $seq = sequence::nextval('concept_order_seq');
+                    RELATE $id->tracks_concept->$concept_id SET
+                        mastery = $c.mastery,
+                        seq = $seq,
+                        last_source = $last_source,
+                        updated_at = $updated_at;
+                };
+                COMMIT TRANSACTION;
+                SELECT * FROM ONLY $id;
+                SELECT out.name AS name, mastery, seq FROM tracks_concept WHERE in = $id ORDER BY seq ASC;
                 "#,
             )
-            .bind(("id", rid("notebook_learning_memories", row.notebook_id)))
-            .bind(("notebook", rid("notebooks", row.notebook_id)))
+            .bind(("id", mem_rid))
+            .bind(("notebook", nb_rid))
             .bind(("enabled", row.enabled))
             .bind(("proficiency_level", row.proficiency_level.clone()))
             .bind(("learning_goal", row.learning_goal.clone()))
-            .bind(("mastered_concepts", row.mastered_concepts.clone()))
-            .bind(("struggling_concepts", row.struggling_concepts.clone()))
             .bind(("study_notes", row.study_notes.clone()))
-            .bind(("flashcards_reviewed", row.flashcards_reviewed))
-            .bind(("flashcards_known", row.flashcards_known))
-            .bind(("quiz_questions_answered", row.quiz_questions_answered))
-            .bind(("quiz_questions_correct", row.quiz_questions_correct))
-            .bind(("learning_turns_count", row.learning_turns_count))
+            .bind(("stats", stats))
+            .bind(("concept_edges", concept_edges))
+            .bind(("last_source", last_source.map(ToString::to_string)))
             .bind(("created_at", created_at))
             .bind(("updated_at", now))
             .await?
             .check()?;
 
-        let saved: Option<DbLearningMemory> = res.take(0)?;
-        saved
-            .map(LearningMemoryRow::try_from)
-            .transpose()?
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to reload learning memory")))
+        let mem_idx = res.num_statements().saturating_sub(2);
+        let concepts_idx = res.num_statements().saturating_sub(1);
+        let saved: Option<DbLearningMemory> = res.take(mem_idx)?;
+        let saved_mem = saved
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Failed to reload learning memory")))?;
+        let concepts: Vec<DbTrackedConcept> = res.take(concepts_idx)?;
+        LearningMemoryRow::from_db(saved_mem, concepts)
     }
 
     async fn publish_event(&self, notebook_id: Uuid, dto: &LearningMemoryDTO) {
@@ -654,8 +734,8 @@ fn row_to_dto(memory: &LearningMemoryRow) -> LearningMemoryDTO {
         enabled: memory.enabled,
         proficiency_level: ProficiencyLevel::from_db_str(&memory.proficiency_level),
         learning_goal: memory.learning_goal.clone(),
-        mastered_concepts: deserialize_concepts(memory.mastered_concepts.as_deref()),
-        struggling_concepts: deserialize_concepts(memory.struggling_concepts.as_deref()),
+        mastered_concepts: memory.mastered_concepts.clone(),
+        struggling_concepts: memory.struggling_concepts.clone(),
         study_notes: memory.study_notes.clone(),
         stats: PracticeStats {
             flashcards_reviewed: memory.flashcards_reviewed,
@@ -754,20 +834,6 @@ fn build_practice_activity_parts(memory: &LearningMemoryRow) -> Vec<String> {
         parts.push(format!("{} tutoring turn(s)", memory.learning_turns_count));
     }
     parts
-}
-
-fn deserialize_concepts(json: Option<&str>) -> Vec<String> {
-    let Some(s) = json.filter(|s| !s.trim().is_empty()) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
-}
-
-fn serialize_concepts(concepts: &[String]) -> Option<String> {
-    if concepts.is_empty() {
-        return None;
-    }
-    serde_json::to_string(concepts).ok()
 }
 
 pub fn normalize_concept(raw: &str) -> Option<String> {

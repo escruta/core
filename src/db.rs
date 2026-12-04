@@ -6,29 +6,17 @@ use std::time::Duration;
 use surrealdb::engine::any::{self, Any};
 use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::opt::Config;
-use surrealdb::types::{RecordId, RecordIdKey, SurrealValue, ToSql};
+use surrealdb::types::{Array, Number, Object, RecordId, RecordIdKey, SurrealValue, ToSql, Value};
 use surrealdb::{IndexedResults, Surreal};
 use uuid::Uuid;
 
 pub type Db = Arc<Surreal<Any>>;
 
-const MIGRATIONS: &[(&str, &str, &str)] = &[
-    (
-        "0001_initial_schema",
-        "Initial SurrealDB 4 schema",
-        include_str!("../migrations/0001_initial_schema.surql"),
-    ),
-    (
-        "0002_serverless_paradigm",
-        "Serverless R2 storage key, DB-backed example questions, and Durable Objects realtime",
-        include_str!("../migrations/0002_serverless_paradigm.surql"),
-    ),
-    (
-        "0003_hybrid_vector_search",
-        "Vector embedding fields on source_chunks and EMBED_SOURCE background job type",
-        include_str!("../migrations/0003_hybrid_vector_search.surql"),
-    ),
-];
+const MIGRATIONS: &[(&str, &str, &str)] = &[(
+    "0001_schema",
+    "Unified SurrealDB 4 multi-model schema (named types, graph edges, composite IDs, materialized refs, f32 vectors)",
+    include_str!("../migrations/0001_schema.surql"),
+)];
 
 #[derive(Debug, SurrealValue)]
 struct MigrationRecord {
@@ -299,11 +287,6 @@ pub fn rid_str(table: &'static str, id: impl Into<String>) -> RecordId {
     RecordId::new(table, id.into())
 }
 
-/// Builds a `RecordId` with an integer key (used for `messages`).
-pub fn rid_i64(table: &'static str, id: i64) -> RecordId {
-    RecordId::new(table, id)
-}
-
 /// Extracts the key of a `RecordId` as a plain `String` without table prefix.
 pub fn record_id_to_string(id: &RecordId) -> String {
     match &id.key {
@@ -340,6 +323,91 @@ pub fn record_id_to_i64(id: &RecordId) -> anyhow::Result<i64> {
             id.to_sql(),
             other.to_sql()
         ),
+    }
+}
+
+/// Builds a composite named-array `RecordId` for `messages`:
+/// `messages:[conversations:<conversation_id>, <seq>]`.
+pub fn rid_message(conversation_id: &str, seq: i64) -> RecordId {
+    RecordId::new(
+        "messages",
+        Array::from(vec![
+            Value::RecordId(rid_str("conversations", conversation_id)),
+            Value::Number(Number::Int(seq)),
+        ]),
+    )
+}
+
+/// Builds a composite named-array `RecordId` for `rate_limits`:
+/// `rate_limits:[<bucket>, <key>, <window>]`.
+pub fn rid_rate_limit(bucket: &str, key: &str, window: i64) -> RecordId {
+    RecordId::new(
+        "rate_limits",
+        Array::from(vec![
+            Value::String(bucket.to_string()),
+            Value::String(key.to_string()),
+            Value::Number(Number::Int(window)),
+        ]),
+    )
+}
+
+/// Extracts the `seq` (`i64`) component from a composite `messages:[conv, seq]` RecordId
+/// (or falls back to numeric key).
+pub fn extract_message_seq(id: &RecordId) -> anyhow::Result<i64> {
+    match &id.key {
+        RecordIdKey::Array(arr) => match arr.get(1) {
+            Some(Value::Number(Number::Int(n))) => Ok(*n),
+            Some(Value::Number(Number::I32(n))) => Ok(*n as i64),
+            Some(Value::Number(Number::U32(n))) => Ok(*n as i64),
+            Some(Value::Number(Number::U64(n))) => i64::try_from(*n)
+                .map_err(|_| anyhow::anyhow!("seq overflow in message id {}", id.to_sql())),
+            Some(other) => anyhow::bail!(
+                "Expected integer seq in message id {}, got {}",
+                id.to_sql(),
+                other.to_sql()
+            ),
+            None => anyhow::bail!("Missing seq element in message id {}", id.to_sql()),
+        },
+        _ => record_id_to_i64(id),
+    }
+}
+
+/// Converts a `serde_json::Value` into a native `surrealdb::types::Value` for
+/// storing structured documents inside `FLEXIBLE` SurrealDB fields.
+pub fn json_to_surreal_value(v: serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Number(Number::Int(i))
+            } else if let Some(u) = n.as_u64() {
+                Value::Number(Number::U64(u))
+            } else if let Some(f) = n.as_f64() {
+                Value::Number(Number::Float(f))
+            } else {
+                Value::String(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => Value::String(s),
+        serde_json::Value::Array(arr) => {
+            Value::Array(Array::from(arr.into_iter().map(json_to_surreal_value).collect::<Vec<_>>()))
+        }
+        serde_json::Value::Object(map) => {
+            let mut obj = Object::default();
+            for (k, val) in map {
+                obj.insert(k, json_to_surreal_value(val));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// Converts a native `surrealdb::types::Value` back into a JSON string for HTTP DTOs.
+pub fn surreal_value_to_json_string(v: Value) -> Option<String> {
+    match v {
+        Value::None | Value::Null => None,
+        other => serde_json::to_string(&other.into_json_value()).ok(),
     }
 }
 

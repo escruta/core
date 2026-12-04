@@ -6,9 +6,6 @@ use crate::models::{
     ConversationStatus, ConversationUpdateDTO, ConversationsPageResponse, DbConversation,
     MessageResponse,
 };
-use crate::services::chat_message::{
-    deserialize_cited_sources, deserialize_selected_source_ids, deserialize_thinking_steps,
-};
 use crate::state::AppState;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -281,18 +278,16 @@ async fn build_conversation_messages_response(
         .into_iter()
         .map(|node| {
             let m = node.message;
-            let cited_sources = deserialize_cited_sources(&m);
-            let selected_sources_count = deserialize_selected_source_ids(&m).len();
-            let thinking_steps = deserialize_thinking_steps(&m);
+            let selected_sources_count = m.selected_source_ids.len();
             MessageResponse {
                 id: m.id,
                 parent_id: m.parent_id,
                 sibling_ids: node.sibling_ids,
                 content: m.content,
                 message_type: m.role,
-                cited_sources,
+                cited_sources: m.cited_sources,
                 selected_sources_count,
-                thinking_steps,
+                thinking_steps: m.thinking_steps,
                 thinking_duration_ms: m.thinking_duration_ms,
             }
         })
