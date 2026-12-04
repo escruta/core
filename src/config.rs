@@ -79,7 +79,7 @@ impl AppConfig {
     pub fn from_env() -> Self {
         let port = env_u16("ESCRUTA_PORT")
             .or_else(|| env_u16("PORT"))
-            .unwrap_or(8080);
+            .unwrap_or(8787);
 
         let bindings_url = env_string("ESCRUTA_BINDINGS_URL", "").trim().to_string();
         let internal_secret = env_string("ESCRUTA_INTERNAL_SECRET", "")
