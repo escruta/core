@@ -16,3 +16,12 @@ ESCRUTA_AI_MODEL=gpt-4o-mini
 # Optional custom routing header for OpenAI-compatible providers:
 # ESCRUTA_AI_SESSION_HEADER=
 # ESCRUTA_AI_SESSION_ID=
+
+# Optional OpenAI-compatible embeddings for native SurrealDB 4 hybrid search (BM25 + vector + RRF).
+# Leave ESCRUTA_EMBEDDING_MODEL empty to use BM25 full-text search only.
+# ESCRUTA_EMBEDDING_MODEL=text-embedding-3-small
+# ESCRUTA_EMBEDDING_BASE_URL=https://api.openai.com/v1
+# ESCRUTA_EMBEDDING_API_KEY=sk-...
+# ESCRUTA_EMBEDDING_DIMENSIONS=1536
+# ESCRUTA_EMBEDDING_INDEX_TYPE=HNSW
+# ESCRUTA_EMBEDDING_BATCH_SIZE=64

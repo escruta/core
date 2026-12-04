@@ -5,6 +5,7 @@ use crate::services::auth_code::AuthCodeService;
 use crate::services::chat_message::ChatMessageService;
 use crate::services::chunk_indexing::ChunkIndexingService;
 use crate::services::email::EmailSender;
+use crate::services::embedding::EmbeddingProvider;
 use crate::services::example_questions::ExampleQuestionService;
 use crate::services::extractor::ContentExtractor;
 use crate::services::learning_memory::LearningMemoryService;
@@ -26,6 +27,7 @@ pub struct AppState {
     pub blob_storage: Arc<dyn BlobStorage>,
     pub job_queue: Arc<dyn JobQueue>,
     pub ai: Arc<dyn AiProvider>,
+    pub embedding: Arc<dyn EmbeddingProvider>,
     pub extractor: Arc<dyn ContentExtractor>,
     pub email_sender: Arc<dyn EmailSender>,
     pub token_service: TokenService,
@@ -52,6 +54,7 @@ impl AppState {
         realtime_publisher: Arc<dyn RealtimePublisher>,
         local_ws_hub: Option<LocalWsRealtimeHub>,
         ai: Arc<dyn AiProvider>,
+        embedding: Arc<dyn EmbeddingProvider>,
         extractor: Arc<dyn ContentExtractor>,
         email_sender: Arc<dyn EmailSender>,
     ) -> Self {
@@ -66,7 +69,7 @@ impl AppState {
         );
         let realtime = RealtimeService::new(realtime_publisher, local_ws_hub, &config);
         let chunk_indexing = ChunkIndexingService::new(db.clone());
-        let retrieval = RetrievalService::new(db.clone());
+        let retrieval = RetrievalService::new(db.clone(), embedding.clone());
         let notebook_context = NotebookContextService::new(db.clone(), retrieval.clone());
         let example_questions =
             ExampleQuestionService::new(notebook_context.clone(), ai.clone());
@@ -80,6 +83,7 @@ impl AppState {
             chunk_indexing.clone(),
             notebook_context.clone(),
             ai.clone(),
+            embedding.clone(),
             realtime.clone(),
             &config,
         );
@@ -99,6 +103,7 @@ impl AppState {
             blob_storage,
             job_queue,
             ai,
+            embedding,
             extractor,
             email_sender,
             token_service,

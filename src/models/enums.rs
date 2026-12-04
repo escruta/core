@@ -265,6 +265,7 @@ impl fmt::Display for JobStatus {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SourceJobType {
     Extract,
+    EmbedSource,
     SourceSummary,
     NotebookSummary,
 }
@@ -273,6 +274,7 @@ impl SourceJobType {
     pub fn as_db_str(self) -> &'static str {
         match self {
             SourceJobType::Extract => "EXTRACT",
+            SourceJobType::EmbedSource => "EMBED_SOURCE",
             SourceJobType::SourceSummary => "SOURCE_SUMMARY",
             SourceJobType::NotebookSummary => "NOTEBOOK_SUMMARY",
         }
@@ -281,6 +283,7 @@ impl SourceJobType {
     pub fn from_db_str(s: &str) -> Option<Self> {
         match s {
             "EXTRACT" => Some(SourceJobType::Extract),
+            "EMBED_SOURCE" => Some(SourceJobType::EmbedSource),
             "SOURCE_SUMMARY" => Some(SourceJobType::SourceSummary),
             "NOTEBOOK_SUMMARY" => Some(SourceJobType::NotebookSummary),
             _ => None,

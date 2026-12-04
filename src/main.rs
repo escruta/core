@@ -3,6 +3,7 @@ use escruta_core::db;
 use escruta_core::routes::build_router;
 use escruta_core::services::ai::OpenAiProvider;
 use escruta_core::services::email::CloudflareEmailService;
+use escruta_core::services::embedding::{build_embedding_provider, build_embeddings_url};
 use escruta_core::services::extractor::NativeContentExtractor;
 use escruta_core::services::queue::{
     JobQueue, LocalChannelJobQueue, QueueJobKind, QueueJobMessage, WorkerJobQueue,
@@ -51,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
         );
         let database = db::connect(&config).await?;
         db::run_migrations(&database).await?;
+        db::ensure_vector_index(&database, &config).await?;
         tracing::info!("SurrealDB 4 schema migrations completed");
         return Ok(());
     }
@@ -65,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
     let database = db::connect(&config).await?;
     if config.db_auto_migrate {
         db::run_migrations(&database).await?;
+        db::ensure_vector_index(&database, &config).await?;
         tracing::info!("SurrealDB 4 schema migrations verified");
     }
 
@@ -74,6 +77,20 @@ async fn main() -> anyhow::Result<()> {
         escruta_core::services::ai::build_completions_url(&config.ai_base_url),
         config.ai_model
     );
+    let embedding = build_embedding_provider(&config)?;
+    if embedding.is_enabled() {
+        tracing::info!(
+            "Embedding provider configured: {} (model: {}, dim: {}, index: {})",
+            build_embeddings_url(&config.embedding_base_url),
+            embedding.model_name(),
+            embedding.dimensions(),
+            config.embedding_index_type.as_surql_str()
+        );
+    } else {
+        tracing::info!(
+            "Embedding provider disabled (ESCRUTA_EMBEDDING_MODEL not set); using BM25 full-text retrieval"
+        );
+    }
     let extractor = Arc::new(NativeContentExtractor::new()?);
     let email_sender = Arc::new(CloudflareEmailService::new(&config)?);
 
@@ -126,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         adapters.realtime_publisher,
         adapters.local_ws_hub,
         ai,
+        embedding,
         extractor,
         email_sender,
     );

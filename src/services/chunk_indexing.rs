@@ -1,16 +1,26 @@
 use crate::db::{rid, Db};
 use crate::error::AppResult;
 use crate::models::DbSourceChunk;
+use crate::services::embedding::EmbeddingProvider;
 use regex::Regex;
 use std::sync::LazyLock;
+use surrealdb::types::{RecordId, SurrealValue};
 use uuid::Uuid;
 
 const CHUNK_SIZE: usize = 2000;
 const CHUNK_OVERLAP: usize = 200;
 const MAX_CHUNKS: usize = 10_000;
 const BATCH_SIZE: usize = 100;
+const MAX_EMBED_INPUT_CHARS: usize = 6_000;
 
 static PARAGRAPH_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
+
+#[derive(Debug, SurrealValue)]
+struct DbChunkForEmbedding {
+    id: RecordId,
+    title: String,
+    content: String,
+}
 
 #[derive(Clone)]
 pub struct ChunkIndexingService {
@@ -79,6 +89,89 @@ impl ChunkIndexingService {
         }
 
         Ok(())
+    }
+
+    /// Generates and persists vector embeddings for all chunks of `source_id` that do not
+    /// yet have an embedding produced by the active `embedding.model_name()`.
+    /// Safe to retry idempotently across queue redeliveries.
+    pub async fn embed_source_chunks(
+        &self,
+        source_id: Uuid,
+        embedding: &dyn EmbeddingProvider,
+        batch_size: usize,
+    ) -> AppResult<usize> {
+        if !embedding.is_enabled() {
+            return Ok(0);
+        }
+
+        let model = embedding.model_name().to_string();
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT id, title, content
+                FROM source_chunks
+                WHERE source = $source
+                  AND (embedding IS NONE OR embedding_model != $model)
+                ORDER BY chunk_index ASC
+                "#,
+            )
+            .bind(("source", rid("sources", source_id)))
+            .bind(("model", model.clone()))
+            .await?
+            .check()?;
+
+        let pending: Vec<DbChunkForEmbedding> = res.take(0)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let effective_batch = batch_size.clamp(1, 256);
+        let mut embedded_count = 0usize;
+
+        for batch in pending.chunks(effective_batch) {
+            let inputs: Vec<String> = batch
+                .iter()
+                .map(|c| format_chunk_for_embedding(&c.title, &c.content))
+                .collect();
+
+            let vectors = embedding.embed_batch(&inputs).await?;
+
+            let mut sql = String::from("BEGIN TRANSACTION;\n");
+            for idx in 0..batch.len() {
+                sql.push_str(&format!(
+                    "UPDATE $id_{idx} SET embedding = $emb_{idx}, embedding_model = $model RETURN NONE;\n"
+                ));
+            }
+            sql.push_str("COMMIT TRANSACTION;");
+
+            let mut query = self.db.query(sql).bind(("model", model.clone()));
+            for (idx, (chunk, vector)) in batch.iter().zip(vectors).enumerate() {
+                query = query
+                    .bind((format!("id_{idx}"), chunk.id.clone()))
+                    .bind((format!("emb_{idx}"), vector));
+            }
+            query.await?.check()?;
+            embedded_count += batch.len();
+        }
+
+        Ok(embedded_count)
+    }
+}
+
+fn format_chunk_for_embedding(title: &str, content: &str) -> String {
+    let trimmed_title = title.trim();
+    let trimmed_content = content.trim();
+    let combined = if !trimmed_title.is_empty() && !trimmed_title.eq_ignore_ascii_case("untitled") {
+        format!("{trimmed_title}\n\n{trimmed_content}")
+    } else {
+        trimmed_content.to_string()
+    };
+
+    if combined.chars().count() > MAX_EMBED_INPUT_CHARS {
+        combined.chars().take(MAX_EMBED_INPUT_CHARS).collect()
+    } else {
+        combined
     }
 }
 

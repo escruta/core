@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
-use escruta_core::config::AppConfig;
+use escruta_core::config::{AppConfig, EmbeddingIndexType};
 use escruta_core::db;
 use escruta_core::error::{AppError, AppResult};
 use escruta_core::models::{
@@ -15,6 +15,7 @@ use escruta_core::services::ai::{
     AiToolCall,
 };
 use escruta_core::services::email::EmailSender;
+use escruta_core::services::embedding::{EmbeddingProvider, NoopEmbeddingProvider};
 use escruta_core::services::extractor::ContentExtractor;
 use escruta_core::services::queue::{JobQueue, QueueJobKind, QueueJobMessage};
 use escruta_core::services::realtime::{LocalWsRealtimeHub, RealtimePublisher};
@@ -173,6 +174,94 @@ impl AiProvider for MockAiProvider {
     }
 }
 
+struct MockEmbeddingProvider {
+    model: String,
+    fail: Mutex<bool>,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl MockEmbeddingProvider {
+    fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            fail: Mutex::new(false),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        *self.fail.lock() = fail;
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().len()
+    }
+
+    fn embed_text(text: &str) -> Vec<f32> {
+        let lower = text.to_lowercase();
+        let quantum = if lower.contains("photon")
+            || lower.contains("bell")
+            || lower.contains("cuántico")
+            || lower.contains("entrelazamiento")
+            || lower.contains("qubit")
+        {
+            1.0
+        } else {
+            0.05
+        };
+        let biology = if lower.contains("dna")
+            || lower.contains("helicase")
+            || lower.contains("ribosoma")
+            || lower.contains("genética")
+        {
+            1.0
+        } else {
+            0.05
+        };
+        let databases = if lower.contains("surrealdb")
+            || lower.contains("bm25")
+            || lower.contains("transactional")
+            || lower.contains("base de datos")
+        {
+            1.0
+        } else {
+            0.05
+        };
+        let history = if lower.contains("rome")
+            || lower.contains("empire")
+            || lower.contains("imperio")
+        {
+            1.0
+        } else {
+            0.05
+        };
+        vec![quantum, biology, databases, history]
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for MockEmbeddingProvider {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed_batch(&self, inputs: &[String]) -> AppResult<Vec<Vec<f32>>> {
+        self.calls.lock().push(inputs.to_vec());
+        if *self.fail.lock() {
+            return Err(AppError::AiRetryable);
+        }
+        Ok(inputs.iter().map(|s| Self::embed_text(s)).collect())
+    }
+}
+
 #[derive(Default)]
 struct RecordingRealtimePublisher {
     events: Mutex<Vec<(Uuid, String, Value)>>,
@@ -249,18 +338,37 @@ struct TestEnv {
 }
 
 async fn setup_test_env() -> TestEnv {
-    setup_test_env_inner(false, true).await
+    setup_test_env_inner(false, true, Arc::new(NoopEmbeddingProvider), None).await
 }
 
 async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
-    setup_test_env_inner(rate_limit_enabled, true).await
+    setup_test_env_inner(
+        rate_limit_enabled,
+        true,
+        Arc::new(NoopEmbeddingProvider),
+        None,
+    )
+    .await
 }
 
 async fn setup_test_env_manual_queue() -> TestEnv {
-    setup_test_env_inner(false, false).await
+    setup_test_env_inner(false, false, Arc::new(NoopEmbeddingProvider), None).await
 }
 
-async fn setup_test_env_inner(rate_limit_enabled: bool, auto_consume_queue: bool) -> TestEnv {
+async fn setup_test_env_with_embeddings(
+    embedding: Arc<dyn EmbeddingProvider>,
+    index_type: EmbeddingIndexType,
+    auto_consume_queue: bool,
+) -> TestEnv {
+    setup_test_env_inner(false, auto_consume_queue, embedding, Some(index_type)).await
+}
+
+async fn setup_test_env_inner(
+    rate_limit_enabled: bool,
+    auto_consume_queue: bool,
+    embedding: Arc<dyn EmbeddingProvider>,
+    vector_index_type: Option<EmbeddingIndexType>,
+) -> TestEnv {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -300,6 +408,15 @@ async fn setup_test_env_inner(rate_limit_enabled: bool, auto_consume_queue: bool
         .await
         .expect("SurrealDB 4 migrations should run cleanly");
 
+    if let Some(index_type) = vector_index_type {
+        config.embedding_model = embedding.model_name().to_string();
+        config.embedding_dimensions = embedding.dimensions().max(1);
+        config.embedding_index_type = index_type;
+        db::ensure_vector_index(&database, &config)
+            .await
+            .expect("SurrealDB 4 vector index should provision cleanly");
+    }
+
     let ai = Arc::new(MockAiProvider::default());
     let extractor = Arc::new(MockContentExtractor::default());
     let email = Arc::new(MockEmailSender::default());
@@ -321,6 +438,7 @@ async fn setup_test_env_inner(rate_limit_enabled: bool, auto_consume_queue: bool
         realtime.clone(),
         Some(realtime.hub.clone()),
         ai.clone(),
+        embedding,
         extractor.clone(),
         email.clone(),
     );
@@ -2391,6 +2509,256 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
         serde_json::from_str::<Value>(&failed_src_body).unwrap()["status"],
         "FAILED"
     );
+}
+
+#[tokio::test]
+async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
+    let mock_embed = Arc::new(MockEmbeddingProvider::new("mock-embed-v1"));
+    let env =
+        setup_test_env_with_embeddings(mock_embed.clone(), EmbeddingIndexType::Hnsw, false).await;
+    let (_, token) = register_user(&env, "Hybrid Search Tester").await;
+
+    // 1. Create two notebooks to verify strict notebook isolation alongside vector search
+    let (_, nb1_body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Hybrid RAG Notebook" })),
+    )
+    .await;
+    let nb1_id = serde_json::from_str::<Value>(&nb1_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nb1_uuid = Uuid::parse_str(&nb1_id).unwrap();
+
+    let (_, nb2_body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Other Notebook" })),
+    )
+    .await;
+    let nb2_id = serde_json::from_str::<Value>(&nb2_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Create two English sources in nb1 and one in nb2
+    let (st, s1_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb1_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Photon Correlations",
+            "content": "Nonlocal photon correlations violate Bell inequalities across distant detectors."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s1_id = Uuid::parse_str(serde_json::from_str::<Value>(&s1_body).unwrap()["id"].as_str().unwrap()).unwrap();
+
+    let (st, s2_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb1_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "DNA Helicase",
+            "content": "During replication, DNA helicase unwinds the double helix at the fork."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s2_id = Uuid::parse_str(serde_json::from_str::<Value>(&s2_body).unwrap()["id"].as_str().unwrap()).unwrap();
+
+    let (st, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb2_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Other Quantum Paper",
+            "content": "Isolated photon qubit measurement in another notebook."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. Process EXTRACT jobs -> each transitions source to READY and enqueues EMBED_SOURCE
+    let extract_jobs = env.queue.take_messages();
+    assert_eq!(extract_jobs.len(), 3);
+    for msg in extract_jobs {
+        assert_eq!(msg.kind, QueueJobKind::Source);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/internal/jobs/source/{}", msg.job_id))
+            .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+            .header("x-escruta-job-attempt", "1")
+            .header("x-escruta-job-max-attempts", "3")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            env.app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    // Source is already READY and searchable via BM25 even BEFORE embeddings finish
+    let pre_embed_hits = env
+        .state
+        .retrieval
+        .search(nb1_uuid, None, "helicase double helix", 5)
+        .await;
+    assert_eq!(pre_embed_hits.len(), 1);
+    assert_eq!(pre_embed_hits[0].source_id, s2_id.to_string());
+
+    // 4. Process the automatically enqueued EMBED_SOURCE jobs
+    let embed_jobs = env.queue.take_messages();
+    assert_eq!(
+        embed_jobs.len(),
+        3,
+        "EXTRACT should enqueue one background EMBED_SOURCE job per source"
+    );
+    for msg in embed_jobs {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/internal/jobs/source/{}", msg.job_id))
+            .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+            .header("x-escruta-job-attempt", "1")
+            .header("x-escruta-job-max-attempts", "3")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            env.app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    // Idempotency: re-running embed_source_chunks skips already-embedded chunks
+    let calls_before = mock_embed.call_count();
+    let reembedded = env
+        .state
+        .chunk_indexing
+        .embed_source_chunks(s1_id, mock_embed.as_ref(), 64)
+        .await
+        .unwrap();
+    assert_eq!(reembedded, 0);
+    assert_eq!(mock_embed.call_count(), calls_before);
+
+    // 5. Cross-language pure semantic retrieval via SurrealDB 4 native search::rrf:
+    // Spanish query has ZERO lexical overlap with the English photon chunk!
+    let semantic_hits = env
+        .state
+        .retrieval
+        .search(nb1_uuid, None, "entrelazamiento cuántico", 2)
+        .await;
+    assert!(!semantic_hits.is_empty());
+    assert_eq!(
+        semantic_hits[0].source_id,
+        s1_id.to_string(),
+        "vector half of native SurrealDB RRF must rank the semantically matching photon chunk first"
+    );
+    // Strict notebook isolation: nb2's photon paper must never leak into nb1
+    assert!(
+        semantic_hits
+            .iter()
+            .all(|doc| doc.notebook_id == nb1_id)
+    );
+
+    // 6. Scoped hybrid search respects selected_source_ids
+    let scoped_hits = env
+        .state
+        .retrieval
+        .search(nb1_uuid, Some(&[s2_id]), "entrelazamiento cuántico", 5)
+        .await;
+    assert_eq!(scoped_hits.len(), 1);
+    assert_eq!(scoped_hits[0].source_id, s2_id.to_string());
+
+    // 7. Graceful degradation: if embedding provider fails transiently on query,
+    // retrieval falls back to BM25 instead of failing
+    mock_embed.set_fail(true);
+    let fallback_hits = env
+        .state
+        .retrieval
+        .search(nb1_uuid, None, "Bell inequalities", 5)
+        .await;
+    assert_eq!(fallback_hits.len(), 1);
+    assert_eq!(fallback_hits[0].source_id, s1_id.to_string());
+
+    // 8. If a background EMBED_SOURCE job fails permanently, the source stays READY (not FAILED)
+    let embed_fail_job_id = env
+        .state
+        .source_jobs
+        .start_embed_source_job(s1_id, nb1_uuid)
+        .await
+        .unwrap();
+    let _ = env.queue.take_messages();
+    // Clear embedding on s1 so the job actually invokes the failing provider
+    env.state
+        .db
+        .query("UPDATE source_chunks SET embedding = NONE WHERE source = $src RETURN NONE")
+        .bind(("src", escruta_core::db::rid("sources", s1_id)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+    // Attempt 1/2 returns 503 Retry on 429 AiRetryable
+    let retry_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{embed_fail_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "1")
+        .header("x-escruta-job-max-attempts", "2")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(retry_req).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Final attempt 2/2 marks EMBED_SOURCE job FAILED (200 ACK) while source stays READY
+    let final_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/source/{embed_fail_job_id}"))
+        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
+        .header("x-escruta-job-attempt", "2")
+        .header("x-escruta-job-max-attempts", "2")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(final_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let (_, s1_after) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb1_id}/sources/{s1_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&s1_after).unwrap()["status"],
+        "READY",
+        "failed background EMBED_SOURCE job must never downgrade a READY source to FAILED"
+    );
+
+    // 9. Verify DISKANN index provisioning also works cleanly on SurrealDB 4
+    let diskann_env = setup_test_env_with_embeddings(
+        Arc::new(MockEmbeddingProvider::new("mock-diskann")),
+        EmbeddingIndexType::DiskAnn,
+        false,
+    )
+    .await;
+    db::ensure_vector_index_with_params(&diskann_env.state.db, EmbeddingIndexType::DiskAnn, 4)
+        .await
+        .expect("re-running DISKANN index provisioning must be idempotent");
 }
 
 async fn await_tool_job(env: &TestEnv, token: &str, nb_id: &str, job_id: &str) {

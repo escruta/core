@@ -131,6 +131,12 @@ cargo run
 | `ESCRUTA_AI_MODEL`                            | Chat/generation model ID                                                                          | (Required)                                 |
 | `ESCRUTA_AI_SESSION_HEADER`                   | Optional custom session/routing header name                                                       |                                            |
 | `ESCRUTA_AI_SESSION_ID`                       | Value for the custom session header                                                               |                                            |
+| `ESCRUTA_EMBEDDING_MODEL`                     | Optional OpenAI-compatible embedding model ID (empty disables vector search, BM25 only)           |                                            |
+| `ESCRUTA_EMBEDDING_BASE_URL`                  | Optional embeddings base URL (defaults to `ESCRUTA_AI_BASE_URL`)                                  | `ESCRUTA_AI_BASE_URL`                      |
+| `ESCRUTA_EMBEDDING_API_KEY`                   | Optional embeddings API key (defaults to `ESCRUTA_AI_API_KEY`)                                    | `ESCRUTA_AI_API_KEY`                       |
+| `ESCRUTA_EMBEDDING_DIMENSIONS`                | Vector dimensionality for SurrealDB's vector index (forwarded as `dimensions` when set)           | `1536`                                     |
+| `ESCRUTA_EMBEDDING_INDEX_TYPE`                | SurrealDB 4 vector index type (`HNSW` or `DISKANN`)                                               | `HNSW`                                     |
+| `ESCRUTA_EMBEDDING_BATCH_SIZE`                | Chunks per `/v1/embeddings` batch request (`1..=256`)                                             | `64`                                       |
 | `ESCRUTA_MAIL_FROM`                           | Sender address configured in Cloudflare Email Service                                             | `noreply@escruta.com`                      |
 | `ESCRUTA_MAIL_LOG_CODE`                       | Log verification code at INFO when email transport is unconfigured                                | `true` (`false` in `cloudflare.config.ts`) |
 | `ESCRUTA_CF_ACCOUNT_ID`                       | Optional Cloudflare Account ID for Email Service REST API (standalone mode)                       |                                            |
@@ -152,7 +158,7 @@ cargo run
 
 ## Database Migrations
 
-Migrations live in `migrations/` (`0001_initial_schema.surql`, `0002_serverless_paradigm.surql`) and run atomically inside transactions tracked in `_migrations`.
+Migrations live in `migrations/` (`0001_initial_schema.surql`, `0002_serverless_paradigm.surql`, `0003_hybrid_vector_search.surql`) and run atomically inside transactions tracked in `_migrations`. When `ESCRUTA_EMBEDDING_MODEL` is configured, startup and `escruta-core migrate` also provision the SurrealDB 4 vector index (`HNSW` or `DISKANN`) on `source_chunks.embedding`.
 
 To run migrations explicitly in CI/CD (and optionally set `ESCRUTA_DB_AUTO_MIGRATE=false` for faster container cold starts):
 

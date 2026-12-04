@@ -1,10 +1,13 @@
 use crate::db::{rid, Db};
 use crate::models::{DbSourceChunk, SourceChunkRow};
+use crate::services::embedding::EmbeddingProvider;
 use std::collections::HashSet;
+use std::sync::Arc;
 use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 const FALLBACK_SCAN_SIZE: i64 = 200;
+const HYBRID_RRF_K: i64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct RetrievedDocument {
@@ -39,11 +42,12 @@ impl From<SourceChunkRow> for RetrievedDocument {
 #[derive(Clone)]
 pub struct RetrievalService {
     db: Db,
+    embedding: Arc<dyn EmbeddingProvider>,
 }
 
 impl RetrievalService {
-    pub fn new(db: Db) -> Self {
-        Self { db }
+    pub fn new(db: Db, embedding: Arc<dyn EmbeddingProvider>) -> Self {
+        Self { db, embedding }
     }
 
     pub async fn search(
@@ -55,6 +59,31 @@ impl RetrievalService {
     ) -> Vec<RetrievedDocument> {
         if query.trim().is_empty() || limit == 0 {
             return Vec::new();
+        }
+
+        if self.embedding.is_enabled() {
+            match self.embedding.embed_one(query).await {
+                Ok(qvec) => {
+                    match self
+                        .hybrid_search(notebook_id, selected_source_ids, query, &qvec, limit)
+                        .await
+                    {
+                        Ok(chunks) if !chunks.is_empty() => {
+                            return chunks.into_iter().map(RetrievedDocument::from).collect();
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                "SurrealDB hybrid search failed, falling back to BM25: {}",
+                                e
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Query embedding failed, falling back to BM25: {}", e);
+                }
+            }
         }
 
         let mut chunks = match self
@@ -94,6 +123,112 @@ impl RetrievalService {
         } else {
             substantive
         }
+    }
+
+    async fn hybrid_search(
+        &self,
+        notebook_id: Uuid,
+        selected_source_ids: Option<&[Uuid]>,
+        query: &str,
+        query_vector: &[f32],
+        limit: usize,
+    ) -> Result<Vec<SourceChunkRow>, surrealdb::Error> {
+        let limit_i64 = limit as i64;
+        let candidate_limit = ((limit * 4).clamp(20, 100)) as i64;
+        let notebook_rid = rid("notebooks", notebook_id);
+        let qvec = query_vector.to_vec();
+
+        let mut res = if let Some(ids) = selected_source_ids.filter(|s| !s.is_empty()) {
+            let source_rids: Vec<RecordId> = ids.iter().map(|id| rid("sources", *id)).collect();
+            self.db
+                .query(
+                    r#"
+                    LET $vs = (
+                        SELECT id, vector::distance::cosine(embedding, $qvec) AS _dist
+                        FROM source_chunks
+                        WHERE notebook = $notebook
+                          AND source IN $sources
+                          AND embedding IS NOT NONE
+                        ORDER BY _dist ASC
+                        LIMIT $candidate_limit
+                    );
+                    LET $ft = (
+                        SELECT id, search::score(1) AS _score
+                        FROM source_chunks
+                        WHERE notebook = $notebook
+                          AND source IN $sources
+                          AND content @1,OR@ $q
+                        ORDER BY _score DESC
+                        LIMIT $candidate_limit
+                    );
+                    LET $fused = search::rrf([$vs, $ft], $limit, $rrf_k);
+                    SELECT
+                        id.id AS id,
+                        id.source AS source,
+                        id.notebook AS notebook,
+                        id.chunk_index AS chunk_index,
+                        id.title AS title,
+                        id.link AS link,
+                        id.content AS content
+                    FROM $fused;
+                    "#,
+                )
+                .bind(("notebook", notebook_rid))
+                .bind(("sources", source_rids))
+                .bind(("q", query.to_string()))
+                .bind(("qvec", qvec))
+                .bind(("candidate_limit", candidate_limit))
+                .bind(("limit", limit_i64))
+                .bind(("rrf_k", HYBRID_RRF_K))
+                .await?
+                .check()?
+        } else {
+            self.db
+                .query(
+                    r#"
+                    LET $vs = (
+                        SELECT id, vector::distance::cosine(embedding, $qvec) AS _dist
+                        FROM source_chunks
+                        WHERE notebook = $notebook
+                          AND embedding IS NOT NONE
+                        ORDER BY _dist ASC
+                        LIMIT $candidate_limit
+                    );
+                    LET $ft = (
+                        SELECT id, search::score(1) AS _score
+                        FROM source_chunks
+                        WHERE notebook = $notebook
+                          AND content @1,OR@ $q
+                        ORDER BY _score DESC
+                        LIMIT $candidate_limit
+                    );
+                    LET $fused = search::rrf([$vs, $ft], $limit, $rrf_k);
+                    SELECT
+                        id.id AS id,
+                        id.source AS source,
+                        id.notebook AS notebook,
+                        id.chunk_index AS chunk_index,
+                        id.title AS title,
+                        id.link AS link,
+                        id.content AS content
+                    FROM $fused;
+                    "#,
+                )
+                .bind(("notebook", notebook_rid))
+                .bind(("q", query.to_string()))
+                .bind(("qvec", qvec))
+                .bind(("candidate_limit", candidate_limit))
+                .bind(("limit", limit_i64))
+                .bind(("rrf_k", HYBRID_RRF_K))
+                .await?
+                .check()?
+        };
+
+        let db_rows: Vec<DbSourceChunk> = res.take(3)?;
+        Ok(db_rows
+            .into_iter()
+            .filter_map(|r| SourceChunkRow::try_from(r).ok())
+            .collect())
     }
 
     async fn fulltext_search(

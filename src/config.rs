@@ -22,6 +22,28 @@ impl DbAuthLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingIndexType {
+    Hnsw,
+    DiskAnn,
+}
+
+impl EmbeddingIndexType {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "DISKANN" | "DISK_ANN" => Self::DiskAnn,
+            _ => Self::Hnsw,
+        }
+    }
+
+    pub fn as_surql_str(self) -> &'static str {
+        match self {
+            Self::Hnsw => "HNSW",
+            Self::DiskAnn => "DISKANN",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub port: u16,
@@ -53,6 +75,20 @@ pub struct AppConfig {
     pub ai_model: String,
     pub ai_session_header: String,
     pub ai_session_id: String,
+    /// OpenAI-compatible embeddings endpoint base URL (defaults to `ai_base_url`).
+    pub embedding_base_url: String,
+    /// API key for the embeddings endpoint (defaults to `ai_api_key`).
+    pub embedding_api_key: String,
+    /// Embedding model ID (e.g. `text-embedding-3-small`). Empty disables embeddings.
+    pub embedding_model: String,
+    /// Vector dimensionality used for SurrealDB's vector index and validation.
+    pub embedding_dimensions: usize,
+    /// Whether `dimensions` was explicitly configured and should be forwarded to `/v1/embeddings`.
+    pub embedding_send_dimensions: bool,
+    /// SurrealDB 4 vector index strategy (`HNSW` or `DISKANN`).
+    pub embedding_index_type: EmbeddingIndexType,
+    /// Maximum number of chunks sent per `/v1/embeddings` batch request.
+    pub embedding_batch_size: usize,
     pub session_expiration_seconds: u64,
     pub auth_code_length: usize,
     pub auth_code_ttl_seconds: u64,
@@ -91,6 +127,18 @@ impl AppConfig {
             internal_secret
         };
 
+        let ai_base_url = env_string("ESCRUTA_AI_BASE_URL", "");
+        let ai_api_key = env_string("ESCRUTA_AI_API_KEY", "");
+        let embedding_base_url_raw = env_string("ESCRUTA_EMBEDDING_BASE_URL", "")
+            .trim()
+            .to_string();
+        let embedding_api_key_raw = env_string("ESCRUTA_EMBEDDING_API_KEY", "")
+            .trim()
+            .to_string();
+        let embedding_dimensions_raw = env::var("ESCRUTA_EMBEDDING_DIMENSIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+
         Self {
             port,
             log_format: env_string("ESCRUTA_LOG_FORMAT", "pretty"),
@@ -109,8 +157,26 @@ impl AppConfig {
             dev_host_db_url: env_string("ESCRUTA_DEV_HOST_DB_URL", "").trim().to_string(),
             internal_secret: resolved_secret,
             ws_ticket_ttl_seconds: env_u64("ESCRUTA_WS_TICKET_TTL_SECONDS", 60).clamp(10, 600),
-            ai_base_url: env_string("ESCRUTA_AI_BASE_URL", ""),
-            ai_api_key: env_string("ESCRUTA_AI_API_KEY", ""),
+            embedding_base_url: if embedding_base_url_raw.is_empty() {
+                ai_base_url.clone()
+            } else {
+                embedding_base_url_raw
+            },
+            embedding_api_key: if embedding_api_key_raw.is_empty() {
+                ai_api_key.clone()
+            } else {
+                embedding_api_key_raw
+            },
+            embedding_model: env_string("ESCRUTA_EMBEDDING_MODEL", "").trim().to_string(),
+            embedding_dimensions: embedding_dimensions_raw.unwrap_or(1536).clamp(1, 65_536),
+            embedding_send_dimensions: embedding_dimensions_raw.is_some(),
+            embedding_index_type: EmbeddingIndexType::parse(&env_string(
+                "ESCRUTA_EMBEDDING_INDEX_TYPE",
+                "HNSW",
+            )),
+            embedding_batch_size: env_usize("ESCRUTA_EMBEDDING_BATCH_SIZE", 64).clamp(1, 256),
+            ai_base_url,
+            ai_api_key,
             ai_model: env_string("ESCRUTA_AI_MODEL", ""),
             ai_session_header: env_string("ESCRUTA_AI_SESSION_HEADER", ""),
             ai_session_id: env_string("ESCRUTA_AI_SESSION_ID", ""),
@@ -142,6 +208,11 @@ impl AppConfig {
     /// Returns `true` when running behind the Cloudflare Worker bindings gateway.
     pub fn is_cloudflare_serverless(&self) -> bool {
         !self.bindings_url.trim().is_empty()
+    }
+
+    /// Returns `true` when an OpenAI-compatible embedding model is configured.
+    pub fn is_embeddings_enabled(&self) -> bool {
+        !self.embedding_model.trim().is_empty()
     }
 
     /// Returns a clean SurrealDB 4 endpoint suitable for `surrealdb::engine::any::connect`.

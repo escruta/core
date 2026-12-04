@@ -7,6 +7,7 @@ use crate::models::{
 };
 use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, AiProvider};
 use crate::services::chunk_indexing::ChunkIndexingService;
+use crate::services::embedding::EmbeddingProvider;
 use crate::services::extractor::ContentExtractor;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
@@ -75,9 +76,11 @@ pub struct SourceJobService {
     chunk_indexing: ChunkIndexingService,
     notebook_context: NotebookContextService,
     ai: Arc<dyn AiProvider>,
+    embedding: Arc<dyn EmbeddingProvider>,
     realtime: RealtimeService,
     summary_parallelism: usize,
     summary_max_chunks: usize,
+    embedding_batch_size: usize,
 }
 
 impl SourceJobService {
@@ -90,6 +93,7 @@ impl SourceJobService {
         chunk_indexing: ChunkIndexingService,
         notebook_context: NotebookContextService,
         ai: Arc<dyn AiProvider>,
+        embedding: Arc<dyn EmbeddingProvider>,
         realtime: RealtimeService,
         config: &AppConfig,
     ) -> Self {
@@ -101,9 +105,11 @@ impl SourceJobService {
             chunk_indexing,
             notebook_context,
             ai,
+            embedding,
             realtime,
             summary_parallelism: config.jobs_summary_parallelism.max(1),
             summary_max_chunks: config.jobs_summary_max_chunks,
+            embedding_batch_size: config.embedding_batch_size,
         }
     }
 
@@ -137,6 +143,64 @@ impl SourceJobService {
             .bind(("notebook", Some(rid("notebooks", notebook_id))))
             .bind(("storage_key", storage_key))
             .bind(("file_name", file_name))
+            .bind(("now", now))
+            .await?
+            .check()?;
+
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Source,
+                job_id,
+            })
+            .await?;
+        Ok(job_id)
+    }
+
+    pub async fn start_embed_source_job(
+        &self,
+        source_id: Uuid,
+        notebook_id: Uuid,
+    ) -> AppResult<Uuid> {
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT VALUE id FROM source_jobs
+                WHERE source = $source
+                  AND job_type = 'EMBED_SOURCE'
+                  AND status IN ['PENDING', 'PROCESSING']
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(("source", rid("sources", source_id)))
+            .await?
+            .check()?;
+
+        let existing: Vec<RecordId> = res.take(0)?;
+        if let Some(existing_rid) = existing.first() {
+            return Ok(record_id_to_uuid(existing_rid)?);
+        }
+
+        let job_id = Uuid::now_v7();
+        let now = Utc::now();
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    source: $source,
+                    notebook: $notebook,
+                    job_type: 'EMBED_SOURCE',
+                    status: 'PENDING',
+                    version: 0,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .bind(("source", Some(rid("sources", source_id))))
+            .bind(("notebook", Some(rid("notebooks", notebook_id))))
             .bind(("now", now))
             .await?
             .check()?;
@@ -330,6 +394,7 @@ impl SourceJobService {
 
         let run_result = match job_type {
             SourceJobType::Extract => self.process_extract(&mut job).await,
+            SourceJobType::EmbedSource => self.process_embed_source(&mut job).await,
             SourceJobType::SourceSummary => self.process_source_summary(&mut job).await,
             SourceJobType::NotebookSummary => self.process_notebook_summary(&mut job).await,
         };
@@ -578,8 +643,48 @@ impl SourceJobService {
         let _ = touch_notebook_last_activity(&self.db, source.notebook_id).await;
         self.notebook_context.evict(source.notebook_id).await;
 
+        if self.embedding.is_enabled()
+            && let Err(err) = self
+                .start_embed_source_job(source.id, source.notebook_id)
+                .await
+        {
+            tracing::warn!(
+                "Failed to enqueue background EMBED_SOURCE job for source {}: {}",
+                source.id,
+                err
+            );
+        }
+
         let owner_id = self.find_source_owner(source.id).await?;
         Ok(owner_id)
+    }
+
+    async fn process_embed_source(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
+        let source_id = job
+            .source_id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing source_id on embed job")))?;
+
+        if !self.embedding.is_enabled() {
+            job.result = Some("Embeddings disabled; skipped".to_string());
+            return Ok(None);
+        }
+
+        let embedded = self
+            .chunk_indexing
+            .embed_source_chunks(source_id, self.embedding.as_ref(), self.embedding_batch_size)
+            .await?;
+
+        tracing::info!(
+            "Embedded {} chunk(s) for source {} using model {}",
+            embedded,
+            source_id,
+            self.embedding.model_name()
+        );
+        job.result = Some(format!(
+            "Embedded {embedded} chunk(s) with {}",
+            self.embedding.model_name()
+        ));
+        Ok(None)
     }
 
     async fn process_source_summary(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
@@ -806,6 +911,10 @@ impl SourceJobService {
                     .publish(owner_id, "source.updated", &payload)
                     .await;
             }
+            SourceJobType::EmbedSource => {
+                // Background semantic indexing enriches an already-READY source without
+                // changing its user-visible lifecycle status.
+            }
             SourceJobType::NotebookSummary => {
                 if let Some(nb_id) = job.notebook_id {
                     self.realtime
@@ -824,6 +933,10 @@ impl SourceJobService {
     }
 
     async fn publish_failure(&self, job: &SourceJobRow, job_type: SourceJobType) {
+        if job_type == SourceJobType::EmbedSource {
+            // Source remains READY and searchable via BM25 even if background embedding fails.
+            return;
+        }
         if job_type == SourceJobType::NotebookSummary {
             if let Some(nb_id) = job.notebook_id
                 && let Ok(Some(owner_id)) = self.find_notebook_owner(nb_id).await

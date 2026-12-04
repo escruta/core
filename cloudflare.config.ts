@@ -55,6 +55,9 @@ export default defineConfig({
       ESCRUTA_MAIL_FROM: bindings.text("noreply@escruta.com"),
       ESCRUTA_MAIL_LOG_CODE: bindings.text("false"),
       ESCRUTA_RATE_LIMIT_ENABLED: bindings.text("true"),
+      ESCRUTA_EMBEDDING_DIMENSIONS: bindings.text("1536"),
+      ESCRUTA_EMBEDDING_INDEX_TYPE: bindings.text("HNSW"),
+      ESCRUTA_EMBEDDING_BATCH_SIZE: bindings.text("64"),
       ESCRUTA_LOG_FORMAT: bindings.text("json"),
       RUST_LOG: bindings.text("info"),
       // Required secrets (configure via `cf workers secrets update` or `.dev.vars`)

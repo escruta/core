@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, DbAuthLevel};
+use crate::config::{AppConfig, DbAuthLevel, EmbeddingIndexType};
 use chrono::{DateTime, Utc};
 use rand::Rng;
 use std::sync::Arc;
@@ -22,6 +22,11 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "0002_serverless_paradigm",
         "Serverless R2 storage key, DB-backed example questions, and Durable Objects realtime",
         include_str!("../migrations/0002_serverless_paradigm.surql"),
+    ),
+    (
+        "0003_hybrid_vector_search",
+        "Vector embedding fields on source_chunks and EMBED_SOURCE background job type",
+        include_str!("../migrations/0003_hybrid_vector_search.surql"),
     ),
 ];
 
@@ -204,6 +209,61 @@ pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Ensures the SurrealDB 4 vector index (`HNSW` or `DISKANN`) exists on
+/// `source_chunks.embedding` when embeddings are enabled in `config`.
+pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
+    if !config.is_embeddings_enabled() {
+        return Ok(());
+    }
+    ensure_vector_index_with_params(db, config.embedding_index_type, config.embedding_dimensions)
+        .await
+}
+
+/// Provisions the `vec_source_chunks_embedding` vector index with explicit index type
+/// and dimensionality. Idempotent and retry-safe across concurrent cold starts.
+pub async fn ensure_vector_index_with_params(
+    db: &Db,
+    index_type: EmbeddingIndexType,
+    dimensions: usize,
+) -> anyhow::Result<()> {
+    let dim = dimensions.clamp(1, 65_536);
+    let kind = index_type.as_surql_str();
+    let sql = format!(
+        "DEFINE INDEX IF NOT EXISTS vec_source_chunks_embedding ON TABLE source_chunks FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;"
+    );
+
+    let delays_ms = [100u64, 250, 500, 1_000, 1_500];
+    let mut attempt = 0usize;
+    loop {
+        match db.query(&sql).await.and_then(|r| r.check()) {
+            Ok(_) => {
+                tracing::info!(
+                    "SurrealDB 4 vector index verified (vec_source_chunks_embedding: {} dim={} COSINE F32)",
+                    kind,
+                    dim
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                let anyhow_err = anyhow::anyhow!(err);
+                if attempt < delays_ms.len() && is_retryable_error(&anyhow_err) {
+                    let jitter = rand::rng().random_range(25..=200);
+                    let delay = Duration::from_millis(delays_ms[attempt] + jitter);
+                    tracing::warn!(
+                        "Vector index provisioning encountered retryable conflict ({}); retrying in {:?}...",
+                        anyhow_err,
+                        delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(anyhow_err);
+            }
+        }
+    }
 }
 
 async fn is_migration_applied(db: &Db, version: &str) -> bool {
