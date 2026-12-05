@@ -266,6 +266,7 @@ impl fmt::Display for JobStatus {
 pub enum SourceJobType {
     Extract,
     EmbedSource,
+    IndexGraph,
     SourceSummary,
     NotebookSummary,
 }
@@ -275,6 +276,7 @@ impl SourceJobType {
         match self {
             SourceJobType::Extract => "EXTRACT",
             SourceJobType::EmbedSource => "EMBED_SOURCE",
+            SourceJobType::IndexGraph => "INDEX_GRAPH",
             SourceJobType::SourceSummary => "SOURCE_SUMMARY",
             SourceJobType::NotebookSummary => "NOTEBOOK_SUMMARY",
         }
@@ -284,6 +286,7 @@ impl SourceJobType {
         match s {
             "EXTRACT" => Some(SourceJobType::Extract),
             "EMBED_SOURCE" => Some(SourceJobType::EmbedSource),
+            "INDEX_GRAPH" => Some(SourceJobType::IndexGraph),
             "SOURCE_SUMMARY" => Some(SourceJobType::SourceSummary),
             "NOTEBOOK_SUMMARY" => Some(SourceJobType::NotebookSummary),
             _ => None,

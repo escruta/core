@@ -8,6 +8,7 @@ use crate::services::email::EmailSender;
 use crate::services::embedding::EmbeddingProvider;
 use crate::services::example_questions::ExampleQuestionService;
 use crate::services::extractor::ContentExtractor;
+use crate::services::graph_rag::GraphRagService;
 use crate::services::learning_memory::LearningMemoryService;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::JobQueue;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub realtime: RealtimeService,
     pub chunk_indexing: ChunkIndexingService,
     pub retrieval: RetrievalService,
+    pub graph_rag: GraphRagService,
     pub notebook_context: NotebookContextService,
     pub example_questions: ExampleQuestionService,
     pub learning_memory: LearningMemoryService,
@@ -70,6 +72,7 @@ impl AppState {
         let realtime = RealtimeService::new(realtime_publisher, local_ws_hub, &config);
         let chunk_indexing = ChunkIndexingService::new(db.clone());
         let retrieval = RetrievalService::new(db.clone(), embedding.clone());
+        let graph_rag = GraphRagService::new(db.clone(), ai.clone(), embedding.clone(), &config);
         let notebook_context = NotebookContextService::new(db.clone(), retrieval.clone());
         let example_questions =
             ExampleQuestionService::new(notebook_context.clone(), ai.clone());
@@ -81,6 +84,7 @@ impl AppState {
             job_queue.clone(),
             extractor.clone(),
             chunk_indexing.clone(),
+            graph_rag.clone(),
             notebook_context.clone(),
             ai.clone(),
             embedding.clone(),
@@ -112,6 +116,7 @@ impl AppState {
             realtime,
             chunk_indexing,
             retrieval,
+            graph_rag,
             notebook_context,
             example_questions,
             learning_memory,

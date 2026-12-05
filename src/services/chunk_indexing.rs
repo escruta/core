@@ -145,18 +145,38 @@ impl ChunkIndexingService {
             }
             sql.push_str("COMMIT TRANSACTION;");
 
-            let mut query = self.db.query(sql).bind(("model", model.clone()));
-            for (idx, (chunk, vector)) in batch.iter().zip(vectors).enumerate() {
-                query = query
-                    .bind((format!("id_{idx}"), chunk.id.clone()))
-                    .bind((format!("emb_{idx}"), vector));
+            let mut attempt = 0usize;
+            let delays_ms = [50u64, 150, 300, 600];
+            loop {
+                let mut query = self.db.query(&sql).bind(("model", model.clone()));
+                for (idx, (chunk, vector)) in batch.iter().zip(vectors.iter()).enumerate() {
+                    query = query
+                        .bind((format!("id_{idx}"), chunk.id.clone()))
+                        .bind((format!("emb_{idx}"), vector.clone()));
+                }
+                match query.await.and_then(|r| r.check()) {
+                    Ok(_) => break,
+                    Err(err) if attempt < delays_ms.len() && is_retryable_tx_error(&err) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(delays_ms[attempt]))
+                            .await;
+                        attempt += 1;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
-            query.await?.check()?;
             embedded_count += batch.len();
         }
 
         Ok(embedded_count)
     }
+}
+
+fn is_retryable_tx_error(err: &surrealdb::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("failed transaction")
+        || msg.contains("cancelled transaction")
+        || msg.contains("conflict")
+        || msg.contains("can be retried")
 }
 
 fn format_chunk_for_embedding(title: &str, content: &str) -> String {

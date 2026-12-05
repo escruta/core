@@ -149,6 +149,9 @@ cargo run
 | `ESCRUTA_AUTH_VERIFICATION_TOKEN_TTL_SECONDS` | Registration verification token lifetime (seconds)                                                | `900`                                      |
 | `ESCRUTA_JOBS_SUMMARY_PARALLELISM`            | Parallel AI calls per source summary                                                              | `5`                                        |
 | `ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS`             | Max chunks sampled per large source summary                                                       | `12`                                       |
+| `ESCRUTA_GRAPH_RAG_ENABLED`                   | Enable background Knowledge Graph indexing (`INDEX_GRAPH`) and Agentic GraphRAG tools             | `true`                                     |
+| `ESCRUTA_GRAPH_RAG_MAX_CHUNKS`                | Max chunks sampled per source for LLM entity/relation extraction (`1..=200`)                      | `24`                                       |
+| `ESCRUTA_GRAPH_RAG_PARALLELISM`               | Parallel LLM extraction windows per `INDEX_GRAPH` job (`1..=16`)                                  | `4`                                        |
 | `ESCRUTA_RATE_LIMIT_ENABLED`                  | Enable SurrealDB-backed rate limiting                                                             | `true`                                     |
 | `ESCRUTA_RATE_LIMIT_AUTH`                     | Auth requests per window                                                                          | `10`                                       |
 | `ESCRUTA_RATE_LIMIT_CHAT`                     | Chat/tool requests per window                                                                     | `30`                                       |
@@ -158,7 +161,7 @@ cargo run
 
 ## Database Migrations
 
-Migrations live in `migrations/` (`0001_initial_schema.surql`, `0002_serverless_paradigm.surql`, `0003_hybrid_vector_search.surql`) and run atomically inside transactions tracked in `_migrations`. When `ESCRUTA_EMBEDDING_MODEL` is configured, startup and `escruta-core migrate` also provision the SurrealDB 4 vector index (`HNSW` or `DISKANN`) on `source_chunks.embedding`.
+Migrations live in `migrations/` (`0001_schema.surql`, `0002_knowledge_graph.surql`) and run atomically inside transactions tracked in `_migrations`. When `ESCRUTA_EMBEDDING_MODEL` is configured, startup and `escruta-core migrate` also provision the SurrealDB 4 vector indexes (`HNSW` or `DISKANN`) on `source_chunks.embedding` and `kg_entities.embedding`.
 
 To run migrations explicitly in CI/CD (and optionally set `ESCRUTA_DB_AUTO_MIGRATE=false` for faster container cold starts):
 

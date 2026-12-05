@@ -58,6 +58,9 @@ export default defineConfig({
       ESCRUTA_EMBEDDING_DIMENSIONS: bindings.text("1536"),
       ESCRUTA_EMBEDDING_INDEX_TYPE: bindings.text("HNSW"),
       ESCRUTA_EMBEDDING_BATCH_SIZE: bindings.text("64"),
+      ESCRUTA_GRAPH_RAG_ENABLED: bindings.text("true"),
+      ESCRUTA_GRAPH_RAG_MAX_CHUNKS: bindings.text("24"),
+      ESCRUTA_GRAPH_RAG_PARALLELISM: bindings.text("4"),
       ESCRUTA_LOG_FORMAT: bindings.text("json"),
       RUST_LOG: bindings.text("info"),
       // Required secrets (configure via `cf workers secrets update` or `.dev.vars`)

@@ -591,6 +591,14 @@ async fn delete_source(
         .await?
         .check()?;
 
+    if let Err(err) = state.graph_rag.cleanup_orphaned_entities(notebook_id).await {
+        tracing::warn!(
+            "Failed to clean up orphaned KG entities after deleting source {}: {}",
+            source_id,
+            err
+        );
+    }
+
     let _ = touch_notebook_last_activity(&state.db, notebook_id).await;
     state.notebook_context.evict(notebook_id).await;
 

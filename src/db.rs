@@ -12,11 +12,18 @@ use uuid::Uuid;
 
 pub type Db = Arc<Surreal<Any>>;
 
-const MIGRATIONS: &[(&str, &str, &str)] = &[(
-    "0001_schema",
-    "Unified SurrealDB 4 multi-model schema (named types, graph edges, composite IDs, materialized refs, f32 vectors)",
-    include_str!("../migrations/0001_schema.surql"),
-)];
+const MIGRATIONS: &[(&str, &str, &str)] = &[
+    (
+        "0001_schema",
+        "Unified SurrealDB 4 multi-model schema (named types, graph edges, composite IDs, materialized refs, f32 vectors)",
+        include_str!("../migrations/0001_schema.surql"),
+    ),
+    (
+        "0002_knowledge_graph",
+        "Knowledge graph entities, relations, chunk mentions, and GraphRAG indexing jobs",
+        include_str!("../migrations/0002_knowledge_graph.surql"),
+    ),
+];
 
 #[derive(Debug, SurrealValue)]
 struct MigrationRecord {
@@ -158,7 +165,12 @@ pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
                 if !errors.is_empty()
                     && let Some(root_err) = errors
                         .values()
-                        .find(|e| !e.message().contains("not executed due to a failed transaction"))
+                        .find(|e| {
+                            let msg = e.message();
+                            !msg.contains("not executed due to a failed transaction")
+                                && !msg.contains("not executed due to a cancelled transaction")
+                                && !msg.contains("the transaction was aborted due to a prior error")
+                        })
                         .or_else(|| errors.values().next())
                 {
                     return Err(anyhow::anyhow!(root_err.clone()));
@@ -209,8 +221,9 @@ pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<
         .await
 }
 
-/// Provisions the `vec_source_chunks_embedding` vector index with explicit index type
-/// and dimensionality. Idempotent and retry-safe across concurrent cold starts.
+/// Provisions the SurrealDB 4 vector indexes (`vec_source_chunks_embedding` and
+/// `vec_kg_entities_embedding`) with explicit index type and dimensionality.
+/// Idempotent and retry-safe across concurrent cold starts.
 pub async fn ensure_vector_index_with_params(
     db: &Db,
     index_type: EmbeddingIndexType,
@@ -219,7 +232,7 @@ pub async fn ensure_vector_index_with_params(
     let dim = dimensions.clamp(1, 65_536);
     let kind = index_type.as_surql_str();
     let sql = format!(
-        "DEFINE INDEX IF NOT EXISTS vec_source_chunks_embedding ON TABLE source_chunks FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;"
+        "DEFINE INDEX IF NOT EXISTS vec_source_chunks_embedding ON TABLE source_chunks FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;\nDEFINE INDEX IF NOT EXISTS vec_kg_entities_embedding ON TABLE kg_entities FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;"
     );
 
     let delays_ms = [100u64, 250, 500, 1_000, 1_500];
@@ -228,7 +241,7 @@ pub async fn ensure_vector_index_with_params(
         match db.query(&sql).await.and_then(|r| r.check()) {
             Ok(_) => {
                 tracing::info!(
-                    "SurrealDB 4 vector index verified (vec_source_chunks_embedding: {} dim={} COSINE F32)",
+                    "SurrealDB 4 vector indexes verified (source_chunks & kg_entities: {} dim={} COSINE F32)",
                     kind,
                     dim
                 );

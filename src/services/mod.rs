@@ -8,6 +8,7 @@ pub mod email;
 pub mod embedding;
 pub mod example_questions;
 pub mod extractor;
+pub mod graph_rag;
 pub mod learning_memory;
 pub mod math_eval;
 pub mod notebook_context;

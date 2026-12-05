@@ -105,6 +105,12 @@ pub struct AppConfig {
     pub cf_email_api_base_url: String,
     pub jobs_summary_parallelism: usize,
     pub jobs_summary_max_chunks: usize,
+    /// Enable automatic background Knowledge Graph extraction & GraphRAG tools.
+    pub graph_rag_enabled: bool,
+    /// Max source chunks sampled per source for LLM entity/relation extraction.
+    pub graph_rag_max_chunks: usize,
+    /// Parallel LLM extraction windows per `INDEX_GRAPH` job.
+    pub graph_rag_parallelism: usize,
     pub rate_limit_enabled: bool,
     pub rate_limit_auth: i64,
     pub rate_limit_chat: i64,
@@ -198,6 +204,9 @@ impl AppConfig {
             ),
             jobs_summary_parallelism: env_usize("ESCRUTA_JOBS_SUMMARY_PARALLELISM", 5).max(1),
             jobs_summary_max_chunks: env_usize("ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS", 12),
+            graph_rag_enabled: env_bool("ESCRUTA_GRAPH_RAG_ENABLED", true),
+            graph_rag_max_chunks: env_usize("ESCRUTA_GRAPH_RAG_MAX_CHUNKS", 24).clamp(1, 200),
+            graph_rag_parallelism: env_usize("ESCRUTA_GRAPH_RAG_PARALLELISM", 4).clamp(1, 16),
             rate_limit_enabled: env_bool("ESCRUTA_RATE_LIMIT_ENABLED", true),
             rate_limit_auth: env_i64("ESCRUTA_RATE_LIMIT_AUTH", 10),
             rate_limit_chat: env_i64("ESCRUTA_RATE_LIMIT_CHAT", 30),

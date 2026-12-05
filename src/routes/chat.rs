@@ -46,12 +46,15 @@ AGENT WORKFLOW:
   * `getSurroundingChunks`: read passages before and after a specific passage UUID (`Source ID`) to recover full context.
   * `listSources`: list available sources and source groups in scope (especially useful when there are many sources or groups).
   * `getNotebookOverview`: inspect the notebook-level summary and main topics.
+  * `searchKnowledgeGraph` (when available): search the notebook's knowledge graph for entities, cross-source relationships, and supporting passages (omit `query` for a structural overview of top hub entities across the notebook).
+  * `exploreEntity` (when available): traverse 1-hop or 2-hop relationships around a specific entity across sources and load supporting passages.
+  * `findEntityConnections` (when available): trace multi-hop relationship paths (up to 4 hops) connecting two entities or concepts across different sources.
   * `calculate`: deterministic evaluator for arithmetic, percentages, averages, powers, logs, trigonometry, etc. Always use it instead of mental arithmetic.
   * `getLearningMemory` (when available): inspect the user's learning memory for this notebook (proficiency level, learning goal, mastered concepts, concepts needing review, and tutoring notes). Use it when the user asks what they should review or wants explanations tailored to what they already know. NEVER treat learning memory as a factual source or cite it.
 - Before answering any question about the sources, ALWAYS use your tools to search or read the relevant sources.
-- Break complex or multi-part questions into focused searches. If a passage seems cut off or incomplete, use `getSurroundingChunks` or `readSourceChunks` to read adjacent sections.
-- Note the distinction in tool outputs: `Source ID: <uuid>` is the passage UUID used in `[source_<uuid>]` citations and `getSurroundingChunks`; `Document ID: <uuid>` is the parent source UUID used in `getSourceOverview`, `readSourceChunks`, and `searchExactMatch`.
-- Never mention internal tool names (such as `searchSources`, `searchExactMatch`, `getSourceOverview`, `readSourceChunks`, `getSurroundingChunks`, `listSources`, `getNotebookOverview`, `calculate`, or `getLearningMemory`) in your final answer.
+- Break complex or multi-part questions into focused searches. For cross-document relationships, cause-effect chains, comparisons, or global thematic questions, combine the knowledge graph tools (`searchKnowledgeGraph`, `exploreEntity`, `findEntityConnections`) with passage search. If a passage seems cut off or incomplete, use `getSurroundingChunks` or `readSourceChunks` to read adjacent sections.
+- Note the distinction in tool outputs: `Source ID: <uuid>` is the passage UUID used in `[source_<uuid>]` citations and `getSurroundingChunks`; `Document ID: <uuid>` is the parent source UUID used in `getSourceOverview`, `readSourceChunks`, and `searchExactMatch`; `Entity ID: <uuid>` is a knowledge graph node UUID used in `exploreEntity` or `findEntityConnections` (never cite an Entity ID directly—always cite the supporting passage's `Source ID`).
+- Never mention internal tool names (such as `searchSources`, `searchExactMatch`, `getSourceOverview`, `readSourceChunks`, `getSurroundingChunks`, `listSources`, `getNotebookOverview`, `searchKnowledgeGraph`, `exploreEntity`, `findEntityConnections`, `calculate`, or `getLearningMemory`) in your final answer.
 - Keep your internal reasoning concise and focused on concepts; avoid echoing raw UUIDs or `[source_...]` tags inside your thoughts, and reserve `[source_<id>]` citations for your final response.
 - If the answer cannot be found in the sources after searching, inform the user clearly.
 
@@ -77,13 +80,16 @@ AGENT WORKFLOW:
   * `getSurroundingChunks`: read passages before and after a specific passage UUID (`Source ID`) to recover full context.
   * `listSources`: list available sources and source groups in scope (especially useful when there are many sources or groups).
   * `getNotebookOverview`: inspect the notebook-level summary and main topics.
+  * `searchKnowledgeGraph` (when available): search the notebook's knowledge graph for entities, cross-source relationships, and supporting passages (omit `query` for top hub entities).
+  * `exploreEntity` (when available): traverse 1-hop or 2-hop relationships around a specific entity across sources to explain how concepts connect.
+  * `findEntityConnections` (when available): trace multi-hop relationship paths (up to 4 hops) connecting two concepts across different sources.
   * `calculate`: deterministic evaluator for arithmetic, percentages, averages, powers, logs, trigonometry, etc. Always use it to verify numeric examples or calculations instead of mental math.
   * `getLearningMemory` (when available): inspect the student's learning memory for this notebook (level, goal, mastered concepts, concepts needing review, tutoring notes, practice stats). Call it when introducing a topic, tailoring depth/analogies, or checking what the student already knows. NEVER cite learning memory or treat it as a factual source.
   * `updateLearningProgress` (when available): record clear evidence of concepts the student has mastered, concepts they struggled with, or a brief pedagogical observation in this notebook's learning memory. Use it sparingly and only when the student's response gives clear evidence.
 - Before answering any question about the sources, ALWAYS use your tools to search or read the relevant sources.
-- Break complex questions into focused searches and gather accurate evidence before teaching. If a passage seems cut off, use `getSurroundingChunks` or `readSourceChunks` to read the surrounding context.
-- Note the distinction in tool outputs: `Source ID: <uuid>` is the passage UUID used in `[source_<uuid>]` citations and `getSurroundingChunks`; `Document ID: <uuid>` is the parent source UUID used in `getSourceOverview`, `readSourceChunks`, and `searchExactMatch`.
-- Never mention internal tool names (such as `searchSources`, `searchExactMatch`, `getSourceOverview`, `readSourceChunks`, `getSurroundingChunks`, `listSources`, `getNotebookOverview`, `calculate`, `getLearningMemory`, or `updateLearningProgress`) in your final answer.
+- Break complex questions into focused searches and gather accurate evidence before teaching. Use the knowledge graph tools when explaining how concepts connect across multiple sources. If a passage seems cut off, use `getSurroundingChunks` or `readSourceChunks` to read the surrounding context.
+- Note the distinction in tool outputs: `Source ID: <uuid>` is the passage UUID used in `[source_<uuid>]` citations and `getSurroundingChunks`; `Document ID: <uuid>` is the parent source UUID used in `getSourceOverview`, `readSourceChunks`, and `searchExactMatch`; `Entity ID: <uuid>` is a knowledge graph node UUID (never cite an Entity ID directly—always cite the supporting passage's `Source ID`).
+- Never mention internal tool names (such as `searchSources`, `searchExactMatch`, `getSourceOverview`, `readSourceChunks`, `getSurroundingChunks`, `listSources`, `getNotebookOverview`, `searchKnowledgeGraph`, `exploreEntity`, `findEntityConnections`, `calculate`, `getLearningMemory`, or `updateLearningProgress`) in your final answer.
 - Keep your internal reasoning concise and focused on concepts; avoid echoing raw UUIDs or `[source_...]` tags inside your thoughts, and reserve `[source_<id>]` citations for your final response.
 - If the topic is not covered in the sources after searching, inform the student clearly.
 
@@ -307,9 +313,11 @@ async fn chat_sync(
         notebook_id,
         mode,
         memory_enabled,
+        state.config.graph_rag_enabled,
         selected_ids.clone(),
         state.db.clone(),
         state.retrieval.clone(),
+        state.graph_rag.clone(),
         state.notebook_context.clone(),
         state.learning_memory.clone(),
         trace_recorder.clone(),
@@ -685,9 +693,11 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
         params.notebook_id,
         params.mode,
         memory_enabled,
+        state.config.graph_rag_enabled,
         selected_ids.clone(),
         state.db.clone(),
         state.retrieval.clone(),
+        state.graph_rag.clone(),
         state.notebook_context.clone(),
         state.learning_memory.clone(),
         trace_recorder.clone(),

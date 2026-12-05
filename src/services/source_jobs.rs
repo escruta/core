@@ -9,6 +9,7 @@ use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, A
 use crate::services::chunk_indexing::ChunkIndexingService;
 use crate::services::embedding::EmbeddingProvider;
 use crate::services::extractor::ContentExtractor;
+use crate::services::graph_rag::GraphRagService;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
 use crate::services::realtime::RealtimeService;
@@ -74,6 +75,7 @@ pub struct SourceJobService {
     job_queue: Arc<dyn JobQueue>,
     extractor: Arc<dyn ContentExtractor>,
     chunk_indexing: ChunkIndexingService,
+    graph_rag: GraphRagService,
     notebook_context: NotebookContextService,
     ai: Arc<dyn AiProvider>,
     embedding: Arc<dyn EmbeddingProvider>,
@@ -81,6 +83,7 @@ pub struct SourceJobService {
     summary_parallelism: usize,
     summary_max_chunks: usize,
     embedding_batch_size: usize,
+    graph_rag_enabled: bool,
 }
 
 impl SourceJobService {
@@ -91,6 +94,7 @@ impl SourceJobService {
         job_queue: Arc<dyn JobQueue>,
         extractor: Arc<dyn ContentExtractor>,
         chunk_indexing: ChunkIndexingService,
+        graph_rag: GraphRagService,
         notebook_context: NotebookContextService,
         ai: Arc<dyn AiProvider>,
         embedding: Arc<dyn EmbeddingProvider>,
@@ -103,6 +107,7 @@ impl SourceJobService {
             job_queue,
             extractor,
             chunk_indexing,
+            graph_rag,
             notebook_context,
             ai,
             embedding,
@@ -110,6 +115,7 @@ impl SourceJobService {
             summary_parallelism: config.jobs_summary_parallelism.max(1),
             summary_max_chunks: config.jobs_summary_max_chunks,
             embedding_batch_size: config.embedding_batch_size,
+            graph_rag_enabled: config.graph_rag_enabled,
         }
     }
 
@@ -191,6 +197,64 @@ impl SourceJobService {
                     source: $source,
                     notebook: $notebook,
                     job_type: 'EMBED_SOURCE',
+                    status: 'PENDING',
+                    version: 0,
+                    created_at: $now,
+                    updated_at: $now
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid("source_jobs", job_id)))
+            .bind(("source", Some(rid("sources", source_id))))
+            .bind(("notebook", Some(rid("notebooks", notebook_id))))
+            .bind(("now", now))
+            .await?
+            .check()?;
+
+        self.job_queue
+            .enqueue(QueueJobMessage {
+                kind: QueueJobKind::Source,
+                job_id,
+            })
+            .await?;
+        Ok(job_id)
+    }
+
+    pub async fn start_index_graph_job(
+        &self,
+        source_id: Uuid,
+        notebook_id: Uuid,
+    ) -> AppResult<Uuid> {
+        let mut res = self
+            .db
+            .query(
+                r#"
+                SELECT VALUE id FROM source_jobs
+                WHERE source = $source
+                  AND job_type = 'INDEX_GRAPH'
+                  AND status IN ['PENDING', 'PROCESSING']
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(("source", rid("sources", source_id)))
+            .await?
+            .check()?;
+
+        let existing: Vec<RecordId> = res.take(0)?;
+        if let Some(existing_rid) = existing.first() {
+            return Ok(record_id_to_uuid(existing_rid)?);
+        }
+
+        let job_id = Uuid::now_v7();
+        let now = Utc::now();
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    source: $source,
+                    notebook: $notebook,
+                    job_type: 'INDEX_GRAPH',
                     status: 'PENDING',
                     version: 0,
                     created_at: $now,
@@ -395,6 +459,7 @@ impl SourceJobService {
         let run_result = match job_type {
             SourceJobType::Extract => self.process_extract(&mut job).await,
             SourceJobType::EmbedSource => self.process_embed_source(&mut job).await,
+            SourceJobType::IndexGraph => self.process_index_graph(&mut job).await,
             SourceJobType::SourceSummary => self.process_source_summary(&mut job).await,
             SourceJobType::NotebookSummary => self.process_notebook_summary(&mut job).await,
         };
@@ -655,6 +720,18 @@ impl SourceJobService {
             );
         }
 
+        if self.graph_rag_enabled
+            && let Err(err) = self
+                .start_index_graph_job(source.id, source.notebook_id)
+                .await
+        {
+            tracing::warn!(
+                "Failed to enqueue background INDEX_GRAPH job for source {}: {}",
+                source.id,
+                err
+            );
+        }
+
         let owner_id = self.find_source_owner(source.id).await?;
         Ok(owner_id)
     }
@@ -683,6 +760,39 @@ impl SourceJobService {
         job.result = Some(format!(
             "Embedded {embedded} chunk(s) with {}",
             self.embedding.model_name()
+        ));
+        Ok(None)
+    }
+
+    async fn process_index_graph(&self, job: &mut SourceJobRow) -> AppResult<Option<Uuid>> {
+        let source_id = job
+            .source_id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing source_id on graph job")))?;
+        let notebook_id = job
+            .notebook_id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Missing notebook_id on graph job")))?;
+
+        if !self.graph_rag_enabled {
+            job.result = Some("GraphRAG indexing disabled; skipped".to_string());
+            return Ok(None);
+        }
+
+        let stats = self
+            .graph_rag
+            .index_source_graph(notebook_id, source_id)
+            .await?;
+
+        tracing::info!(
+            "Indexed knowledge graph for source {}: {} entities, {} mentions, {} relations ({} embedded)",
+            source_id,
+            stats.entities_upserted,
+            stats.mentions_created,
+            stats.relations_created,
+            stats.entities_embedded
+        );
+        job.result = Some(format!(
+            "Indexed {} entities, {} mentions, {} relations",
+            stats.entities_upserted, stats.mentions_created, stats.relations_created
         ));
         Ok(None)
     }
@@ -907,9 +1017,9 @@ impl SourceJobService {
                     .publish(owner_id, "source.updated", &payload)
                     .await;
             }
-            SourceJobType::EmbedSource => {
-                // Background semantic indexing enriches an already-READY source without
-                // changing its user-visible lifecycle status.
+            SourceJobType::EmbedSource | SourceJobType::IndexGraph => {
+                // Background semantic & knowledge-graph indexing enriches an already-READY source
+                // without changing its user-visible lifecycle status.
             }
             SourceJobType::NotebookSummary => {
                 if let Some(nb_id) = job.notebook_id {
@@ -929,8 +1039,8 @@ impl SourceJobService {
     }
 
     async fn publish_failure(&self, job: &SourceJobRow, job_type: SourceJobType) {
-        if job_type == SourceJobType::EmbedSource {
-            // Source remains READY and searchable via BM25 even if background embedding fails.
+        if matches!(job_type, SourceJobType::EmbedSource | SourceJobType::IndexGraph) {
+            // Source remains READY and searchable via BM25/hybrid even if background enrichment fails.
             return;
         }
         if job_type == SourceJobType::NotebookSummary {

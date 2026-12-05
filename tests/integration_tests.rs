@@ -338,7 +338,7 @@ struct TestEnv {
 }
 
 async fn setup_test_env() -> TestEnv {
-    setup_test_env_inner(false, true, Arc::new(NoopEmbeddingProvider), None).await
+    setup_test_env_inner(false, true, Arc::new(NoopEmbeddingProvider), None, false).await
 }
 
 async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
@@ -347,12 +347,13 @@ async fn setup_test_env_with_rate_limit(rate_limit_enabled: bool) -> TestEnv {
         true,
         Arc::new(NoopEmbeddingProvider),
         None,
+        false,
     )
     .await
 }
 
 async fn setup_test_env_manual_queue() -> TestEnv {
-    setup_test_env_inner(false, false, Arc::new(NoopEmbeddingProvider), None).await
+    setup_test_env_inner(false, false, Arc::new(NoopEmbeddingProvider), None, false).await
 }
 
 async fn setup_test_env_with_embeddings(
@@ -360,7 +361,15 @@ async fn setup_test_env_with_embeddings(
     index_type: EmbeddingIndexType,
     auto_consume_queue: bool,
 ) -> TestEnv {
-    setup_test_env_inner(false, auto_consume_queue, embedding, Some(index_type)).await
+    setup_test_env_inner(false, auto_consume_queue, embedding, Some(index_type), false).await
+}
+
+async fn setup_test_env_with_graph_rag(
+    embedding: Arc<dyn EmbeddingProvider>,
+    index_type: Option<EmbeddingIndexType>,
+    auto_consume_queue: bool,
+) -> TestEnv {
+    setup_test_env_inner(false, auto_consume_queue, embedding, index_type, true).await
 }
 
 async fn setup_test_env_inner(
@@ -368,6 +377,7 @@ async fn setup_test_env_inner(
     auto_consume_queue: bool,
     embedding: Arc<dyn EmbeddingProvider>,
     vector_index_type: Option<EmbeddingIndexType>,
+    graph_rag_enabled: bool,
 ) -> TestEnv {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -399,6 +409,7 @@ async fn setup_test_env_inner(
     config.rate_limit_enabled = rate_limit_enabled;
     config.rate_limit_auth = 2;
     config.rate_limit_window_seconds = 60;
+    config.graph_rag_enabled = graph_rag_enabled;
 
     let database = db::connect(&config)
         .await
@@ -3035,4 +3046,421 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
     assert!(rem_msgs.is_empty(), "messages must cascade-delete via conversation delete event");
     assert!(rem_concepts.is_empty(), "concepts must cascade-delete with notebook");
     assert!(rem_edges.is_empty(), "tracks_concept edges must cascade-delete");
+}
+
+async fn send_internal_job(
+    app: &Router,
+    secret: &str,
+    kind: &str,
+    job_id: Uuid,
+    attempt: u32,
+    max_attempts: u32,
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/internal/jobs/{kind}/{job_id}"))
+        .header(INTERNAL_SECRET_HEADER, secret)
+        .header("x-escruta-job-attempt", attempt.to_string())
+        .header("x-escruta-job-max-attempts", max_attempts.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
+    let embedding = Arc::new(MockEmbeddingProvider::new("mock-embed-kg"));
+    let env = setup_test_env_with_graph_rag(
+        embedding.clone(),
+        Some(EmbeddingIndexType::Hnsw),
+        false,
+    )
+    .await;
+    let (_, token) = register_user(&env, "GraphRAG Tester").await;
+
+    // 1. Create notebook
+    let (status, nb_body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Molecular Biology GraphRAG" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let nb_id = serde_json::from_str::<Value>(&nb_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nb_uuid = Uuid::parse_str(&nb_id).unwrap();
+
+    // 2. Create two sources that share a bridge entity ("Replication Fork")
+    let (_, s1_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "DNA Unwinding",
+            "content": "DNA Helicase unwinds double-stranded DNA to form the Replication Fork during synthesis."
+        })),
+    )
+    .await;
+    let s1_id = serde_json::from_str::<Value>(&s1_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s1_uuid = Uuid::parse_str(&s1_id).unwrap();
+
+    let (_, s2_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Checkpoint Signaling",
+            "content": "A stalled Replication Fork activates the ATR Checkpoint kinase, which arrests Cell Cycle progression."
+        })),
+    )
+    .await;
+    let s2_id = serde_json::from_str::<Value>(&s2_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s2_uuid = Uuid::parse_str(&s2_id).unwrap();
+
+    // 3. Process the 2 EXTRACT jobs -> should enqueue EMBED_SOURCE and INDEX_GRAPH jobs
+    let extract_msgs = env.queue.take_messages();
+    assert_eq!(extract_msgs.len(), 2);
+    for msg in extract_msgs {
+        let (st, _) = send_internal_job(
+            &env.app,
+            &env.state.config.internal_secret,
+            "source",
+            msg.job_id,
+            1,
+            4,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 4. Script structured GraphRAG extraction responses for the two sources
+    env.ai.clear();
+    env.ai.push_complete(AiCompletionResponse {
+        content: json!({
+            "entities": [
+                {
+                    "name": "DNA Helicase",
+                    "type": "METHOD",
+                    "description": "Enzyme that unwinds double-stranded DNA.",
+                    "aliases": ["Helicase"],
+                    "chunkIndices": [0]
+                },
+                {
+                    "name": "Replication Fork",
+                    "type": "CONCEPT",
+                    "description": "Y-shaped region where DNA strands separate for copying.",
+                    "aliases": [],
+                    "chunkIndices": [0]
+                }
+            ],
+            "relations": [
+                {
+                    "source": "DNA Helicase",
+                    "target": "Replication Fork",
+                    "relation": "FORMS",
+                    "description": "DNA Helicase unwinds strands to form the Replication Fork.",
+                    "chunkIndex": 0
+                }
+            ]
+        })
+        .to_string(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    });
+    env.ai.push_complete(AiCompletionResponse {
+        content: json!({
+            "entities": [
+                {
+                    "name": "Replication Fork",
+                    "type": "CONCEPT",
+                    "description": "Active replication site that can stall under DNA stress.",
+                    "aliases": ["RF"],
+                    "chunkIndices": [0]
+                },
+                {
+                    "name": "ATR Checkpoint",
+                    "type": "METHOD",
+                    "description": "Kinase signaling checkpoint responding to stalled forks.",
+                    "aliases": ["ATR"],
+                    "chunkIndices": [0]
+                },
+                {
+                    "name": "Cell Cycle",
+                    "type": "CONCEPT",
+                    "description": "Ordered phases of cell growth and division.",
+                    "aliases": [],
+                    "chunkIndices": [0]
+                }
+            ],
+            "relations": [
+                {
+                    "source": "Replication Fork",
+                    "target": "ATR Checkpoint",
+                    "relation": "ACTIVATES",
+                    "description": "A stalled Replication Fork activates ATR Checkpoint.",
+                    "chunkIndex": 0
+                },
+                {
+                    "source": "ATR Checkpoint",
+                    "target": "Cell Cycle",
+                    "relation": "ARRESTS",
+                    "description": "ATR Checkpoint halts Cell Cycle progression.",
+                    "chunkIndex": 0
+                }
+            ]
+        })
+        .to_string(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    });
+
+    // 5. Process all enqueued background jobs (EMBED_SOURCE + INDEX_GRAPH for both sources)
+    let bg_msgs = env.queue.take_messages();
+    assert_eq!(
+        bg_msgs.len(),
+        4,
+        "Each EXTRACT should enqueue both EMBED_SOURCE and INDEX_GRAPH"
+    );
+    for msg in bg_msgs {
+        let (st, _) = send_internal_job(
+            &env.app,
+            &env.state.config.internal_secret,
+            "source",
+            msg.job_id,
+            1,
+            4,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 6. Verify merged cross-source entity & native SurrealDB 4 graph edges
+    let mut verify_res = env
+        .state
+        .db
+        .query(
+            r#"
+            SELECT count() FROM kg_entities WHERE notebook = $nb GROUP ALL;
+            SELECT VALUE mention_count FROM kg_entities WHERE notebook = $nb AND normalized_name = 'replication fork';
+            SELECT VALUE array::len(embedding ?? []) FROM kg_entities WHERE notebook = $nb AND normalized_name = 'dna helicase';
+            "#,
+        )
+        .bind(("nb", escruta_core::db::rid("notebooks", nb_uuid)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let entity_count = escruta_core::db::take_count(&mut verify_res, 0).unwrap();
+    let fork_mentions: Vec<i64> = verify_res.take(1).unwrap();
+    let emb_lens: Vec<i64> = verify_res.take(2).unwrap();
+    assert_eq!(entity_count, 4, "Replication Fork must merge across both sources");
+    assert_eq!(fork_mentions, vec![2], "Replication Fork must have 2 chunk mentions across sources");
+    assert_eq!(emb_lens, vec![4], "KG entities must store vector embeddings when enabled");
+
+    // 7. Verify multi-hop pathfinding across BOTH sources: DNA Helicase -> Replication Fork -> ATR Checkpoint -> Cell Cycle
+    let paths_res = env
+        .state
+        .graph_rag
+        .find_entity_paths(nb_uuid, None, "Helicase", "Cell Cycle", 4)
+        .await
+        .unwrap();
+    assert_eq!(paths_res.paths.len(), 1);
+    assert_eq!(paths_res.paths[0].hops.len(), 3);
+    assert_eq!(paths_res.paths[0].hops[0].relation_type, "FORMS");
+    assert_eq!(paths_res.paths[0].hops[1].relation_type, "ACTIVATES");
+    assert_eq!(paths_res.paths[0].hops[2].relation_type, "ARRESTS");
+    assert!(
+        paths_res.evidence_docs.len() >= 2,
+        "Evidence passages must come from both participating sources"
+    );
+
+    // 8. Verify selectedSourceIds scoping isolates Source 1 from Source 2
+    let scoped_paths = env
+        .state
+        .graph_rag
+        .find_entity_paths(nb_uuid, Some(&[s1_uuid]), "DNA Helicase", "Cell Cycle", 4)
+        .await
+        .unwrap();
+    assert!(
+        scoped_paths.to_entity.is_none() && scoped_paths.paths.is_empty(),
+        "Entities from unselected Source 2 must not leak when scoped to Source 1"
+    );
+    let s2_search = env
+        .state
+        .graph_rag
+        .search_graph(nb_uuid, Some(&[s2_uuid]), "ATR Checkpoint", 5)
+        .await
+        .unwrap();
+    assert!(
+        s2_search.entities.iter().any(|e| e.name == "ATR Checkpoint"),
+        "Scoped search on Source 2 must find ATR Checkpoint"
+    );
+
+    // 9. Verify Agentic GraphRAG tools work end-to-end inside `/chat` and produce grounded citations
+    env.ai.clear();
+    env.ai.push_complete(AiCompletionResponse {
+        content: String::new(),
+        reasoning_content: None,
+        tool_calls: vec![
+            AiToolCall {
+                id: "call_kg_search".to_string(),
+                call_type: "function".to_string(),
+                function: AiFunctionCall {
+                    name: "searchKnowledgeGraph".to_string(),
+                    arguments: json!({ "query": "Replication Fork" }).to_string(),
+                },
+            },
+            AiToolCall {
+                id: "call_kg_explore".to_string(),
+                call_type: "function".to_string(),
+                function: AiFunctionCall {
+                    name: "exploreEntity".to_string(),
+                    arguments: json!({ "entity": "Replication Fork", "depth": 2 }).to_string(),
+                },
+            },
+            AiToolCall {
+                id: "call_kg_paths".to_string(),
+                call_type: "function".to_string(),
+                function: AiFunctionCall {
+                    name: "findEntityConnections".to_string(),
+                    arguments: json!({
+                        "fromEntity": "DNA Helicase",
+                        "toEntity": "Cell Cycle",
+                        "maxHops": 4
+                    })
+                    .to_string(),
+                },
+            },
+        ],
+    });
+    env.ai.push_complete(AiCompletionResponse {
+        content: "DNA Helicase forms the Replication Fork, which when stalled activates the ATR Checkpoint and arrests the Cell Cycle.".to_string(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    });
+
+    let (chat_status, chat_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/chat"),
+        Some(&token),
+        Some(json!({
+            "userInput": "How does DNA Helicase connect to Cell Cycle arrest across my sources?"
+        })),
+    )
+    .await;
+    assert_eq!(chat_status, StatusCode::OK);
+    let chat_json: Value = serde_json::from_str(&chat_body).unwrap();
+    let cited = chat_json["citedSources"].as_array().unwrap();
+    let cited_doc_ids: std::collections::HashSet<&str> = cited
+        .iter()
+        .filter_map(|c| c["documentId"].as_str())
+        .collect();
+    assert!(
+        cited_doc_ids.contains(s1_id.as_str()) && cited_doc_ids.contains(s2_id.as_str()),
+        "GraphRAG tool calls must collect grounded citations from both sources"
+    );
+
+    // 10. Delete Source 2 -> orphaned entities (ATR Checkpoint, Cell Cycle) must be cleaned up,
+    // while DNA Helicase and Replication Fork remain intact.
+    let (del_status, _) = send_json(
+        &env.app,
+        Method::DELETE,
+        &format!("/notebooks/{nb_id}/sources/{s2_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+
+    let mut after_del = env
+        .state
+        .db
+        .query("SELECT VALUE normalized_name FROM kg_entities WHERE notebook = $nb ORDER BY normalized_name ASC")
+        .bind(("nb", escruta_core::db::rid("notebooks", nb_uuid)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let remaining_entities: Vec<String> = after_del.take(0).unwrap();
+    assert_eq!(
+        remaining_entities,
+        vec!["dna helicase".to_string(), "replication fork".to_string()]
+    );
+
+    // 11. If an INDEX_GRAPH job fails permanently, the source stays READY (not FAILED)
+    let (_, s3_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Resilient Source",
+            "content": "Even if background graph indexing fails, this source remains READY."
+        })),
+    )
+    .await;
+    let s3_id = serde_json::from_str::<Value>(&s3_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let s3_extract = env.queue.take_messages();
+    assert_eq!(s3_extract.len(), 1);
+    let (st, _) = send_internal_job(
+        &env.app,
+        &env.state.config.internal_secret,
+        "source",
+        s3_extract[0].job_id,
+        1,
+        2,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    env.ai.clear();
+    env.ai.push_error(AppError::AiFatal(StatusCode::BAD_REQUEST));
+    let s3_bg = env.queue.take_messages();
+    for msg in s3_bg {
+        let (st, _) = send_internal_job(
+            &env.app,
+            &env.state.config.internal_secret,
+            "source",
+            msg.job_id,
+            2,
+            2,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, s3_get) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/notebooks/{nb_id}/sources/{s3_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&s3_get).unwrap()["status"],
+        "READY",
+        "failed background INDEX_GRAPH job must never downgrade a READY source to FAILED"
+    );
 }

@@ -6,6 +6,7 @@ use crate::models::{
 };
 use crate::services::agent_trace::AgentTraceRecorder;
 use crate::services::ai::{AiFunctionDefinition, AiToolDefinition};
+use crate::services::graph_rag::{GraphEntityInfo, GraphRagService, GraphRelationInfo};
 use crate::services::learning_memory::{normalize_concept_list, LearningMemoryService};
 use crate::services::math_eval;
 use crate::services::notebook_context::NotebookContextService;
@@ -17,6 +18,7 @@ use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 const SEARCH_TOP_K: usize = 6;
+const GRAPH_SEARCH_TOP_K: usize = 8;
 const EXACT_SEARCH_TOP_K: i64 = 8;
 const OPENING_CHUNKS_LIMIT: i64 = 3;
 const DEFAULT_READ_CHUNKS_COUNT: i32 = 4;
@@ -32,9 +34,11 @@ pub struct NotebookAgentToolset {
     notebook_id: Uuid,
     mode: ChatMode,
     memory_enabled: bool,
+    graph_rag_enabled: bool,
     selected_source_ids: Vec<Uuid>,
     db: Db,
     retrieval: RetrievalService,
+    graph_rag: GraphRagService,
     notebook_context: NotebookContextService,
     learning_memory: LearningMemoryService,
     trace_recorder: AgentTraceRecorder,
@@ -48,9 +52,11 @@ impl NotebookAgentToolset {
         notebook_id: Uuid,
         mode: ChatMode,
         memory_enabled: bool,
+        graph_rag_enabled: bool,
         selected_source_ids: Vec<Uuid>,
         db: Db,
         retrieval: RetrievalService,
+        graph_rag: GraphRagService,
         notebook_context: NotebookContextService,
         learning_memory: LearningMemoryService,
         trace_recorder: AgentTraceRecorder,
@@ -59,9 +65,11 @@ impl NotebookAgentToolset {
             notebook_id,
             mode,
             memory_enabled,
+            graph_rag_enabled,
             selected_source_ids,
             db,
             retrieval,
+            graph_rag,
             notebook_context,
             learning_memory,
             trace_recorder,
@@ -232,6 +240,74 @@ impl NotebookAgentToolset {
             ),
         ];
 
+        if self.graph_rag_enabled {
+            defs.push(tool_def(
+                "searchKnowledgeGraph",
+                "Search the notebook's Knowledge Graph for entities (concepts, people, methods, theories, technologies), their cross-source relationships, and grounded supporting passages. Omit `query` to inspect the most central hub entities and key relationships across the notebook.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Optional entity, concept, or theme to search for in the knowledge graph; omit to get top hub entities across the notebook"
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "Brief explanation of what entities or relationships you are looking for"
+                        }
+                    }
+                }),
+            ));
+            defs.push(tool_def(
+                "exploreEntity",
+                "Traverse 1-hop or 2-hop relationships around a specific entity in the notebook's Knowledge Graph (by name, alias, or Entity UUID) to discover connected concepts across different sources and load their supporting passages.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "entity": {
+                            "type": "string",
+                            "description": "Entity name, alias, or Entity UUID to explore"
+                        },
+                        "depth": {
+                            "type": "integer",
+                            "description": "Number of relationship hops to expand (1 or 2, default 1)"
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "Brief explanation of why you are exploring this entity's neighborhood"
+                        }
+                    },
+                    "required": ["entity"]
+                }),
+            ));
+            defs.push(tool_def(
+                "findEntityConnections",
+                "Find multi-hop relationship paths connecting two entities or concepts across the notebook's sources (up to 4 hops), returning the exact chain of relationships and grounded evidence passages.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "fromEntity": {
+                            "type": "string",
+                            "description": "Starting entity name, alias, or Entity UUID"
+                        },
+                        "toEntity": {
+                            "type": "string",
+                            "description": "Target entity name, alias, or Entity UUID"
+                        },
+                        "maxHops": {
+                            "type": "integer",
+                            "description": "Maximum number of hops to traverse (1 to 4, default 3)"
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "Brief explanation of what connection you are tracing"
+                        }
+                    },
+                    "required": ["fromEntity", "toEntity"]
+                }),
+            ));
+        }
+
         if self.memory_enabled {
             defs.push(tool_def(
                 "getLearningMemory",
@@ -337,6 +413,32 @@ impl NotebookAgentToolset {
                 let expression = arg_str(&args, "expression").unwrap_or_default();
                 let rationale = arg_str(&args, "rationale");
                 self.calculate(&expression, rationale.as_deref())
+            }
+            "searchKnowledgeGraph" if self.graph_rag_enabled => {
+                let query = arg_str(&args, "query");
+                let rationale = arg_str(&args, "rationale");
+                self.search_knowledge_graph(query.as_deref(), rationale.as_deref())
+                    .await
+            }
+            "exploreEntity" if self.graph_rag_enabled => {
+                let entity = arg_str(&args, "entity").unwrap_or_default();
+                let depth = arg_i32(&args, "depth");
+                let rationale = arg_str(&args, "rationale");
+                self.explore_entity(&entity, depth, rationale.as_deref())
+                    .await
+            }
+            "findEntityConnections" if self.graph_rag_enabled => {
+                let from_entity = arg_str(&args, "fromEntity").unwrap_or_default();
+                let to_entity = arg_str(&args, "toEntity").unwrap_or_default();
+                let max_hops = arg_i32(&args, "maxHops");
+                let rationale = arg_str(&args, "rationale");
+                self.find_entity_connections(
+                    &from_entity,
+                    &to_entity,
+                    max_hops,
+                    rationale.as_deref(),
+                )
+                .await
             }
             "getLearningMemory" if self.memory_enabled => {
                 let topic = arg_str(&args, "topic");
@@ -1153,6 +1255,332 @@ impl NotebookAgentToolset {
         }
     }
 
+    pub async fn search_knowledge_graph(
+        &self,
+        query: Option<&str>,
+        rationale: Option<&str>,
+    ) -> String {
+        let clean_query = clean_text(query);
+        let detail = clean_query
+            .clone()
+            .unwrap_or_else(|| "Notebook knowledge graph overview".to_string());
+        let step_id = self.trace_recorder.start_step(
+            "search",
+            "Searching knowledge graph",
+            Some(detail),
+            clean_text(rationale),
+        );
+
+        let selected = (!self.selected_source_ids.is_empty())
+            .then_some(self.selected_source_ids.as_slice());
+
+        let result = match self
+            .graph_rag
+            .search_graph(
+                self.notebook_id,
+                selected,
+                clean_query.as_deref().unwrap_or(""),
+                GRAPH_SEARCH_TOP_K,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.trace_recorder
+                    .fail_step(&step_id, Some("Knowledge graph search failed".to_string()));
+                return format!("Error searching knowledge graph: {err}");
+            }
+        };
+
+        self.record_documents(&result.evidence_docs);
+        let source_titles = extract_distinct_titles(&result.evidence_docs);
+
+        if result.entities.is_empty() {
+            self.trace_recorder.complete_step(
+                &step_id,
+                Some("No knowledge graph entities found".to_string()),
+                Some(Vec::new()),
+            );
+            return match clean_query {
+                Some(q) => format!(
+                    "No matching entities were found in the knowledge graph for \"{q}\". Try searchSources or searchExactMatch to search passages directly."
+                ),
+                None => "The knowledge graph has no indexed entities for the selected sources yet. Use searchSources or getNotebookOverview instead.".to_string(),
+            };
+        }
+
+        let summary = format!(
+            "Found {} {}, {} {}",
+            result.entities.len(),
+            if result.entities.len() == 1 {
+                "entity"
+            } else {
+                "entities"
+            },
+            result.relations.len(),
+            if result.relations.len() == 1 {
+                "relation"
+            } else {
+                "relations"
+            }
+        );
+        self.trace_recorder
+            .complete_step(&step_id, Some(summary), Some(source_titles));
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Knowledge Graph Entities ({}):\n",
+            result.entities.len()
+        ));
+        append_graph_entities(&mut out, &result.entities);
+
+        if !result.relations.is_empty() {
+            out.push_str(&format!(
+                "\nRelationships ({}):\n",
+                result.relations.len()
+            ));
+            append_graph_relations(&mut out, &result.relations);
+        }
+
+        if !result.evidence_docs.is_empty() {
+            out.push_str(&format!(
+                "\nSupporting Passages ({}):\n\n",
+                result.evidence_docs.len()
+            ));
+            append_documents(&mut out, &result.evidence_docs, None);
+        }
+
+        out
+    }
+
+    pub async fn explore_entity(
+        &self,
+        entity: &str,
+        depth: Option<i32>,
+        rationale: Option<&str>,
+    ) -> String {
+        let clean_entity = entity.trim();
+        let hops = depth.unwrap_or(1).clamp(1, 2) as usize;
+        let detail = if clean_entity.is_empty() {
+            "Entity".to_string()
+        } else {
+            format!("{clean_entity} ({hops}-hop)")
+        };
+        let step_id = self.trace_recorder.start_step(
+            "context",
+            "Exploring entity graph",
+            Some(detail),
+            clean_text(rationale),
+        );
+
+        if clean_entity.is_empty() {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Empty entity name".to_string()));
+            return "Entity name or UUID cannot be empty.".to_string();
+        }
+
+        let selected = (!self.selected_source_ids.is_empty())
+            .then_some(self.selected_source_ids.as_slice());
+
+        let result = match self
+            .graph_rag
+            .explore_entity(self.notebook_id, selected, clean_entity, hops)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.trace_recorder
+                    .fail_step(&step_id, Some("Entity exploration failed".to_string()));
+                return format!("Error exploring entity: {err}");
+            }
+        };
+
+        let Some(focal) = result.focal else {
+            self.trace_recorder.complete_step(
+                &step_id,
+                Some("Entity not found".to_string()),
+                Some(Vec::new()),
+            );
+            return format!(
+                "No entity matching \"{clean_entity}\" was found in the scoped knowledge graph. Try searchKnowledgeGraph to list available entities or searchSources for passage search."
+            );
+        };
+
+        self.record_documents(&result.evidence_docs);
+        let source_titles = extract_distinct_titles(&result.evidence_docs);
+        let summary = format!(
+            "{} connected {}, {} {}",
+            result.neighbors.len(),
+            if result.neighbors.len() == 1 {
+                "entity"
+            } else {
+                "entities"
+            },
+            result.relations.len(),
+            if result.relations.len() == 1 {
+                "relation"
+            } else {
+                "relations"
+            }
+        );
+        self.trace_recorder.complete_step_with_detail(
+            &step_id,
+            Some(format!("{} ({}-hop)", focal.name, result.depth)),
+            Some(summary),
+            Some(source_titles),
+        );
+
+        let mut out = format!("Focal Entity ({}-hop neighborhood):\n", result.depth);
+        append_graph_entities(&mut out, &[focal]);
+
+        if !result.neighbors.is_empty() {
+            out.push_str(&format!(
+                "\nConnected Entities ({}):\n",
+                result.neighbors.len()
+            ));
+            append_graph_entities(&mut out, &result.neighbors);
+        }
+
+        if !result.relations.is_empty() {
+            out.push_str(&format!(
+                "\nRelationships ({}):\n",
+                result.relations.len()
+            ));
+            append_graph_relations(&mut out, &result.relations);
+        }
+
+        if !result.evidence_docs.is_empty() {
+            out.push_str(&format!(
+                "\nSupporting Passages ({}):\n\n",
+                result.evidence_docs.len()
+            ));
+            append_documents(&mut out, &result.evidence_docs, None);
+        }
+
+        out
+    }
+
+    pub async fn find_entity_connections(
+        &self,
+        from_entity: &str,
+        to_entity: &str,
+        max_hops: Option<i32>,
+        rationale: Option<&str>,
+    ) -> String {
+        let clean_from = from_entity.trim();
+        let clean_to = to_entity.trim();
+        let hops = max_hops.unwrap_or(3).clamp(1, 4) as usize;
+        let detail = format!("{clean_from} ↔ {clean_to}");
+        let step_id = self.trace_recorder.start_step(
+            "context",
+            "Tracing entity connections",
+            Some(detail),
+            clean_text(rationale),
+        );
+
+        if clean_from.is_empty() || clean_to.is_empty() {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Missing entity endpoints".to_string()));
+            return "Both fromEntity and toEntity must be provided.".to_string();
+        }
+
+        let selected = (!self.selected_source_ids.is_empty())
+            .then_some(self.selected_source_ids.as_slice());
+
+        let result = match self
+            .graph_rag
+            .find_entity_paths(self.notebook_id, selected, clean_from, clean_to, hops)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.trace_recorder
+                    .fail_step(&step_id, Some("Connection trace failed".to_string()));
+                return format!("Error tracing entity connections: {err}");
+            }
+        };
+
+        let (Some(start), Some(goal)) = (result.from_entity, result.to_entity) else {
+            self.trace_recorder.complete_step(
+                &step_id,
+                Some("Entity not found".to_string()),
+                Some(Vec::new()),
+            );
+            return format!(
+                "Could not resolve both \"{clean_from}\" and \"{clean_to}\" in the scoped knowledge graph. Use searchKnowledgeGraph to check exact entity names."
+            );
+        };
+
+        self.record_documents(&result.evidence_docs);
+        let source_titles = extract_distinct_titles(&result.evidence_docs);
+
+        if start.id == goal.id {
+            self.trace_recorder.complete_step(
+                &step_id,
+                Some("Resolved to same entity".to_string()),
+                Some(source_titles),
+            );
+            let mut out = format!(
+                "Both inputs resolved to the same entity: {} ({}).\n",
+                start.name, start.entity_type
+            );
+            if !result.evidence_docs.is_empty() {
+                out.push_str("\nSupporting Passages:\n\n");
+                append_documents(&mut out, &result.evidence_docs, None);
+            }
+            return out;
+        }
+
+        if result.paths.is_empty() {
+            self.trace_recorder.complete_step_with_detail(
+                &step_id,
+                Some(format!("{} ↔ {}", start.name, goal.name)),
+                Some(format!("No path within {hops} hops")),
+                Some(source_titles),
+            );
+            return format!(
+                "No direct or multi-hop connection was found between \"{}\" and \"{}\" within {hops} hops in the selected sources. Try exploreEntity on each entity or searchSources directly.",
+                start.name, goal.name
+            );
+        }
+
+        let min_hops = result.paths[0].hops.len();
+        self.trace_recorder.complete_step_with_detail(
+            &step_id,
+            Some(format!("{} ↔ {}", start.name, goal.name)),
+            Some(format!(
+                "Found {} {} ({min_hops} {})",
+                result.paths.len(),
+                if result.paths.len() == 1 {
+                    "path"
+                } else {
+                    "paths"
+                },
+                if min_hops == 1 { "hop" } else { "hops" }
+            )),
+            Some(source_titles),
+        );
+
+        let mut out = format!(
+            "Connections between \"{}\" ({}) and \"{}\" ({}):\n",
+            start.name, start.entity_type, goal.name, goal.entity_type
+        );
+        for (idx, path) in result.paths.iter().enumerate() {
+            out.push_str(&format!("\nPath {} ({} hop{}):\n", idx + 1, path.hops.len(), if path.hops.len() == 1 { "" } else { "s" }));
+            append_graph_relations(&mut out, &path.hops);
+        }
+
+        if !result.evidence_docs.is_empty() {
+            out.push_str(&format!(
+                "\nSupporting Passages ({}):\n\n",
+                result.evidence_docs.len()
+            ));
+            append_documents(&mut out, &result.evidence_docs, None);
+        }
+
+        out
+    }
+
     pub async fn get_learning_memory(
         &self,
         topic: Option<&str>,
@@ -1346,6 +1774,38 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> AiToolDefinitio
             description: description.to_string(),
             parameters,
         },
+    }
+}
+
+fn append_graph_entities(out: &mut String, entities: &[GraphEntityInfo]) {
+    for entity in entities {
+        out.push_str(&format!(
+            "- {} [{}] (Entity ID: {}, Mentions: {})",
+            entity.name, entity.entity_type, entity.id, entity.mention_count
+        ));
+        if !entity.aliases.is_empty() {
+            out.push_str(&format!(" | Aliases: {}", entity.aliases.join(", ")));
+        }
+        if !entity.description.is_empty() {
+            out.push_str(&format!(" — {}", entity.description));
+        }
+        out.push('\n');
+    }
+}
+
+fn append_graph_relations(out: &mut String, relations: &[GraphRelationInfo]) {
+    for rel in relations {
+        out.push_str(&format!(
+            "- {} --[{}]--> {}",
+            rel.from_name, rel.relation_type, rel.to_name
+        ));
+        if !rel.description.is_empty() {
+            out.push_str(&format!(": {}", rel.description));
+        }
+        if let Some(ref cid) = rel.chunk_id {
+            out.push_str(&format!(" (Source ID: {cid})"));
+        }
+        out.push('\n');
     }
 }
 
