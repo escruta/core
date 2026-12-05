@@ -248,12 +248,9 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
     }
 }
 
-/// Builds the configured embedding provider (`OpenAiEmbeddingProvider` when
-/// `ESCRUTA_EMBEDDING_MODEL` is set, otherwise `NoopEmbeddingProvider`).
+/// Builds the configured embedding provider (`OpenAiEmbeddingProvider`).
+/// Fails at startup if `ESCRUTA_EMBEDDING_MODEL` (or its base URL) is not configured.
 pub fn build_embedding_provider(config: &AppConfig) -> anyhow::Result<Arc<dyn EmbeddingProvider>> {
-    if !config.is_embeddings_enabled() {
-        return Ok(Arc::new(NoopEmbeddingProvider));
-    }
     Ok(Arc::new(OpenAiEmbeddingProvider::new(config)?))
 }
 

@@ -131,7 +131,7 @@ cargo run
 | `ESCRUTA_AI_MODEL`                            | Chat/generation model ID                                                                          | (Required)                                 |
 | `ESCRUTA_AI_SESSION_HEADER`                   | Optional custom session/routing header name                                                       |                                            |
 | `ESCRUTA_AI_SESSION_ID`                       | Value for the custom session header                                                               |                                            |
-| `ESCRUTA_EMBEDDING_MODEL`                     | Optional OpenAI-compatible embedding model ID (empty disables vector search, BM25 only)           |                                            |
+| `ESCRUTA_EMBEDDING_MODEL`                     | OpenAI-compatible embedding model ID                                                              | (Required)                                 |
 | `ESCRUTA_EMBEDDING_BASE_URL`                  | Optional embeddings base URL (defaults to `ESCRUTA_AI_BASE_URL`)                                  | `ESCRUTA_AI_BASE_URL`                      |
 | `ESCRUTA_EMBEDDING_API_KEY`                   | Optional embeddings API key (defaults to `ESCRUTA_AI_API_KEY`)                                    | `ESCRUTA_AI_API_KEY`                       |
 | `ESCRUTA_EMBEDDING_DIMENSIONS`                | Vector dimensionality for SurrealDB's vector index (forwarded as `dimensions` when set)           | `1536`                                     |
