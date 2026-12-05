@@ -1214,6 +1214,7 @@ impl GraphRagService {
     ) -> Result<Vec<DbKgEntity>, surrealdb::Error> {
         let limit_i64 = limit as i64;
         let candidate_limit = ((limit * 3).clamp(20, 100)) as i64;
+        let qdim = query_vector.len() as i64;
         let mut res = self
             .db
             .query(
@@ -1223,6 +1224,7 @@ impl GraphRagService {
                     FROM kg_entities
                     WHERE notebook = $notebook
                       AND embedding IS NOT NONE
+                      AND array::len(embedding) = $qdim
                     ORDER BY _dist ASC
                     LIMIT $candidate_limit
                 );
@@ -1257,6 +1259,7 @@ impl GraphRagService {
             .bind(("notebook", rid("notebooks", notebook_id)))
             .bind(("q", query.to_string()))
             .bind(("qvec", query_vector.to_vec()))
+            .bind(("qdim", qdim))
             .bind(("candidate_limit", candidate_limit))
             .bind(("limit", limit_i64))
             .bind(("rrf_k", HYBRID_RRF_K))

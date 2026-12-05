@@ -212,7 +212,7 @@ pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
 }
 
 /// Ensures the SurrealDB 4 vector index (`HNSW` or `DISKANN`) exists on
-/// `source_chunks.embedding` when embeddings are enabled in `config`.
+/// `source_chunks.embedding` and `kg_entities.embedding` when embeddings are enabled in `config`.
 pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
     if !config.is_embeddings_enabled() {
         return Ok(());
@@ -221,8 +221,13 @@ pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<
         .await
 }
 
-/// Provisions the SurrealDB 4 vector indexes (`vec_source_chunks_embedding` and
+/// Provisions or reconciles the SurrealDB 4 vector indexes (`vec_source_chunks_embedding` and
 /// `vec_kg_entities_embedding`) with explicit index type and dimensionality.
+///
+/// When an existing vector index has a different index type or dimensionality (for example after
+/// changing `ESCRUTA_EMBEDDING_MODEL` / `ESCRUTA_EMBEDDING_DIMENSIONS`), incompatible vectors whose
+/// length differs from `dimensions` are cleared and the index is rebuilt so future writes and
+/// `vector::distance::cosine` queries never fail with dimension mismatches.
 /// Idempotent and retry-safe across concurrent cold starts.
 pub async fn ensure_vector_index_with_params(
     db: &Db,
@@ -231,29 +236,102 @@ pub async fn ensure_vector_index_with_params(
 ) -> anyhow::Result<()> {
     let dim = dimensions.clamp(1, 65_536);
     let kind = index_type.as_surql_str();
-    let sql = format!(
-        "DEFINE INDEX IF NOT EXISTS vec_source_chunks_embedding ON TABLE source_chunks FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;\nDEFINE INDEX IF NOT EXISTS vec_kg_entities_embedding ON TABLE kg_entities FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;"
-    );
 
+    for (table, index_name) in [
+        ("source_chunks", "vec_source_chunks_embedding"),
+        ("kg_entities", "vec_kg_entities_embedding"),
+    ] {
+        ensure_table_vector_index(db, table, index_name, index_type, dim).await?;
+    }
+
+    tracing::info!(
+        "SurrealDB 4 vector indexes verified (source_chunks & kg_entities: {} dim={} COSINE F32)",
+        kind,
+        dim
+    );
+    Ok(())
+}
+
+async fn ensure_table_vector_index(
+    db: &Db,
+    table: &str,
+    index_name: &str,
+    index_type: EmbeddingIndexType,
+    dim: usize,
+) -> anyhow::Result<()> {
+    let kind = index_type.as_surql_str();
+    let info_sql = format!("INFO FOR TABLE {table};");
+
+    let mut info_res = query_with_retry(db, &info_sql, None, &format!("Vector index inspection on {table}")).await?;
+    let info_val: Option<Value> = info_res.take(0)?;
+    let existing_def = info_val.map(Value::into_json_value).and_then(|json| {
+        json.get("indexes")
+            .and_then(|idxs| idxs.get(index_name))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+    });
+
+    if let Some(ref def) = existing_def {
+        if vector_index_matches_params(def, index_type, dim) {
+            return Ok(());
+        }
+        tracing::warn!(
+            "Vector index {} on {} does not match configured {} dim={} (existing: {}); clearing incompatible embeddings and rebuilding index",
+            index_name,
+            table,
+            kind,
+            dim,
+            def
+        );
+    }
+
+    let rebuild_sql = if existing_def.is_some() {
+        format!(
+            "REMOVE INDEX IF EXISTS {index_name} ON TABLE {table};\n\
+             UPDATE {table} SET embedding = NONE, embedding_model = NONE WHERE embedding IS NOT NONE AND array::len(embedding) != $dim RETURN NONE;\n\
+             DEFINE INDEX IF NOT EXISTS {index_name} ON TABLE {table} FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;"
+        )
+    } else {
+        format!(
+            "UPDATE {table} SET embedding = NONE, embedding_model = NONE WHERE embedding IS NOT NONE AND array::len(embedding) != $dim RETURN NONE;\n\
+             DEFINE INDEX IF NOT EXISTS {index_name} ON TABLE {table} FIELDS embedding {kind} DIMENSION {dim} DIST COSINE TYPE F32;"
+        )
+    };
+
+    query_with_retry(
+        db,
+        &rebuild_sql,
+        Some(dim as i64),
+        &format!("Vector index provisioning on {table}"),
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn query_with_retry(
+    db: &Db,
+    sql: &str,
+    dim_bind: Option<i64>,
+    label: &str,
+) -> anyhow::Result<IndexedResults> {
     let delays_ms = [100u64, 250, 500, 1_000, 1_500];
     let mut attempt = 0usize;
     loop {
-        match db.query(&sql).await.and_then(|r| r.check()) {
-            Ok(_) => {
-                tracing::info!(
-                    "SurrealDB 4 vector indexes verified (source_chunks & kg_entities: {} dim={} COSINE F32)",
-                    kind,
-                    dim
-                );
-                return Ok(());
-            }
+        let mut q = db.query(sql);
+        if let Some(dim) = dim_bind {
+            q = q.bind(("dim", dim));
+        }
+        match q.await.and_then(|r| r.check()) {
+            Ok(res) => return Ok(res),
             Err(err) => {
                 let anyhow_err = anyhow::anyhow!(err);
                 if attempt < delays_ms.len() && is_retryable_error(&anyhow_err) {
                     let jitter = rand::rng().random_range(25..=200);
                     let delay = Duration::from_millis(delays_ms[attempt] + jitter);
                     tracing::warn!(
-                        "Vector index provisioning encountered retryable conflict ({}); retrying in {:?}...",
+                        "{} encountered retryable conflict ({}); retrying in {:?}...",
+                        label,
                         anyhow_err,
                         delay
                     );
@@ -265,6 +343,24 @@ pub async fn ensure_vector_index_with_params(
             }
         }
     }
+}
+
+fn vector_index_matches_params(
+    definition: &str,
+    index_type: EmbeddingIndexType,
+    dim: usize,
+) -> bool {
+    let upper = definition.to_ascii_uppercase();
+    let tokens: Vec<&str> = upper.split_whitespace().collect();
+    let kind = index_type.as_surql_str();
+    let dim_str = dim.to_string();
+
+    tokens.contains(&kind)
+        && tokens
+            .windows(2)
+            .any(|w| w[0] == "DIMENSION" && w[1] == dim_str)
+        && tokens.windows(2).any(|w| w[0] == "DIST" && w[1] == "COSINE")
+        && tokens.windows(2).any(|w| w[0] == "TYPE" && w[1] == "F32")
 }
 
 async fn is_migration_applied(db: &Db, version: &str) -> bool {
@@ -438,4 +534,34 @@ pub fn is_unique_violation(err: &surrealdb::Error) -> bool {
     }
     let msg = err.message().to_ascii_lowercase();
     msg.contains("already contains") || msg.contains("already exists")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_surrealdb_vector_index_definition() {
+        let hnsw_1536 = "DEFINE INDEX vec_source_chunks_embedding ON source_chunks FIELDS embedding HNSW DIMENSION 1536 DIST COSINE TYPE F32 EFC 150 M 12 M0 24 LM 0.40242960438184466f";
+        assert!(vector_index_matches_params(
+            hnsw_1536,
+            EmbeddingIndexType::Hnsw,
+            1536
+        ));
+        assert!(!vector_index_matches_params(
+            hnsw_1536,
+            EmbeddingIndexType::Hnsw,
+            768
+        ));
+        assert!(!vector_index_matches_params(
+            hnsw_1536,
+            EmbeddingIndexType::Hnsw,
+            153
+        ));
+        assert!(!vector_index_matches_params(
+            hnsw_1536,
+            EmbeddingIndexType::DiskAnn,
+            1536
+        ));
+    }
 }

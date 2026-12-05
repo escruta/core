@@ -3464,3 +3464,155 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         "failed background INDEX_GRAPH job must never downgrade a READY source to FAILED"
     );
 }
+
+#[tokio::test]
+async fn vector_index_reconciles_when_embedding_dimensions_change() {
+    let env = setup_test_env_with_embeddings(
+        Arc::new(MockEmbeddingProvider::new("mock-embed-4d")),
+        EmbeddingIndexType::Hnsw,
+        false,
+    )
+    .await;
+    let (_, token) = register_user(&env, "Dim Migration Tester").await;
+
+    let (_, nb_body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Dimension Migration Notebook" })),
+    )
+    .await;
+    let nb_id = serde_json::from_str::<Value>(&nb_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let nb_uuid = Uuid::parse_str(&nb_id).unwrap();
+
+    let (st, s1_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Photon Correlations",
+            "content": "Nonlocal photon correlations violate Bell inequalities across distant detectors."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s1_id = Uuid::parse_str(
+        serde_json::from_str::<Value>(&s1_body).unwrap()["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Process EXTRACT -> EMBED_SOURCE (4-dim)
+    for msg in env.queue.take_messages() {
+        let (st, _) = send_internal_job(
+            &env.app,
+            &env.state.config.internal_secret,
+            "source",
+            msg.job_id,
+            1,
+            2,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for msg in env.queue.take_messages() {
+        let (st, _) = send_internal_job(
+            &env.app,
+            &env.state.config.internal_secret,
+            "source",
+            msg.job_id,
+            1,
+            2,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Seed a 4-dim KG entity as well
+    let ent_id = escruta_core::db::rid("kg_entities", Uuid::now_v7());
+    env.state
+        .db
+        .query(
+            r#"
+            CREATE $id CONTENT {
+                notebook: $nb,
+                name: 'Bell Inequality',
+                normalized_name: 'bell inequality',
+                entity_type: 'THEORY',
+                description: 'Quantum nonlocality bound',
+                aliases: [],
+                mention_count: 1,
+                embedding: [1.0, 0.0, 0.0, 0.0],
+                embedding_model: 'mock-embed-4d'
+            } RETURN NONE
+            "#,
+        )
+        .bind(("id", ent_id.clone()))
+        .bind(("nb", escruta_core::db::rid("notebooks", nb_uuid)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+    // Now switch vector index configuration from 4 dims to 8 dims
+    escruta_core::db::ensure_vector_index_with_params(
+        &env.state.db,
+        EmbeddingIndexType::Hnsw,
+        8,
+    )
+    .await
+    .expect("reconciling vector index from dim=4 to dim=8 must succeed");
+
+    // Old 4-dim embeddings must have been cleared so 8-dim writes & searches succeed
+    let mut cleared_res = env
+        .state
+        .db
+        .query("SELECT VALUE count() FROM source_chunks WHERE source = $src AND embedding IS NOT NONE GROUP ALL")
+        .bind(("src", escruta_core::db::rid("sources", s1_id)))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let remaining_4d: Option<i64> = cleared_res.take(0).unwrap();
+    assert_eq!(remaining_4d.unwrap_or(0), 0);
+
+    // Writing an 8-dim vector to both source_chunks and kg_entities must now succeed
+    let vec8: Vec<f32> = vec![0.125; 8];
+    env.state
+        .db
+        .query(
+            r#"
+            UPDATE source_chunks SET embedding = $v, embedding_model = 'mock-8d' WHERE source = $src RETURN NONE;
+            UPDATE $ent SET embedding = $v, embedding_model = 'mock-8d' RETURN NONE;
+            "#,
+        )
+        .bind(("v", vec8))
+        .bind(("src", escruta_core::db::rid("sources", s1_id)))
+        .bind(("ent", ent_id))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+    // Even if a query runs with 4-dim provider against 8-dim rows, array::len guard prevents cosine() crash
+    let hits = env
+        .state
+        .retrieval
+        .search(nb_uuid, None, "Bell inequalities", 5)
+        .await;
+    assert!(!hits.is_empty());
+
+    let kg_hits = env
+        .state
+        .graph_rag
+        .search_graph(nb_uuid, None, "Bell Inequality", 5)
+        .await
+        .unwrap();
+    assert!(!kg_hits.entities.is_empty());
+}

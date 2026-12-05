@@ -137,6 +137,7 @@ impl RetrievalService {
         let candidate_limit = ((limit * 4).clamp(20, 100)) as i64;
         let notebook_rid = rid("notebooks", notebook_id);
         let qvec = query_vector.to_vec();
+        let qdim = qvec.len() as i64;
 
         let mut res = if let Some(ids) = selected_source_ids.filter(|s| !s.is_empty()) {
             let source_rids: Vec<RecordId> = ids.iter().map(|id| rid("sources", *id)).collect();
@@ -149,6 +150,7 @@ impl RetrievalService {
                         WHERE notebook = $notebook
                           AND source IN $sources
                           AND embedding IS NOT NONE
+                          AND array::len(embedding) = $qdim
                         ORDER BY _dist ASC
                         LIMIT $candidate_limit
                     );
@@ -177,6 +179,7 @@ impl RetrievalService {
                 .bind(("sources", source_rids))
                 .bind(("q", query.to_string()))
                 .bind(("qvec", qvec))
+                .bind(("qdim", qdim))
                 .bind(("candidate_limit", candidate_limit))
                 .bind(("limit", limit_i64))
                 .bind(("rrf_k", HYBRID_RRF_K))
@@ -191,6 +194,7 @@ impl RetrievalService {
                         FROM source_chunks
                         WHERE notebook = $notebook
                           AND embedding IS NOT NONE
+                          AND array::len(embedding) = $qdim
                         ORDER BY _dist ASC
                         LIMIT $candidate_limit
                     );
@@ -217,6 +221,7 @@ impl RetrievalService {
                 .bind(("notebook", notebook_rid))
                 .bind(("q", query.to_string()))
                 .bind(("qvec", qvec))
+                .bind(("qdim", qdim))
                 .bind(("candidate_limit", candidate_limit))
                 .bind(("limit", limit_i64))
                 .bind(("rrf_k", HYBRID_RRF_K))
