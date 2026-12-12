@@ -1,0 +1,52 @@
+# Configuration
+
+## Worker / Container variables (`cloudflare.config.ts` & secrets)
+
+| Variable                                      | Description                                                                                       | Default                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `ESCRUTA_INTERNAL_SECRET`                     | Shared secret authenticating Worker ↔ Container internal routes and HMAC-SHA256 WebSocket tickets | (Required in prod)                         |
+| `ESCRUTA_CONTAINER_POOL_SIZE`                 | Number of stateless API container Durable Objects in the production routing pool                  | `3`                                        |
+| `ESCRUTA_JOB_CONTAINER_POOL_SIZE`             | Number of dedicated job container Durable Objects for Cloudflare Queue workers in production      | `2`                                        |
+| `ESCRUTA_CONTAINER_INSTANCE_TYPE`             | Cloudflare Container instance (`lite`, `basic`, `standard-1`..`standard-4`)                       | `basic`                                    |
+| `ESCRUTA_CONTAINER_INACTIVITY_MS`             | Scale-to-zero inactivity timeout in milliseconds                                                  | `300000` (5m)                              |
+| `ESCRUTA_JOB_MAX_ATTEMPTS`                    | Total queue delivery attempts (`1 + maxRetries`)                                                  | `4`                                        |
+| `ESCRUTA_DB_URL`                              | SurrealDB 4 / SurrealDB Earth URL (`https://`, `http://`, `wss://`, `ws://`)                      | `http://localhost:8000`                    |
+| `ESCRUTA_DB_NAMESPACE`                        | SurrealDB namespace                                                                               | `main`                                     |
+| `ESCRUTA_DB_DATABASE`                         | SurrealDB database                                                                                | `main`                                     |
+| `ESCRUTA_DB_USER`                             | SurrealDB username (ignored when `ESCRUTA_DB_TOKEN` is set)                                       | `root`                                     |
+| `ESCRUTA_DB_PASSWORD`                         | SurrealDB password                                                                                | `root`                                     |
+| `ESCRUTA_DB_TOKEN`                            | Optional SurrealDB JWT/Bearer token                                                               |                                            |
+| `ESCRUTA_DB_AUTH_LEVEL`                       | Auth scope (`root`, `namespace`, `database`, `none`)                                              | `root`                                     |
+| `ESCRUTA_DB_AUTO_MIGRATE`                     | Run embedded migrations on startup (set `false` if using `escruta-core migrate` in CI)            | `true`                                     |
+| `ESCRUTA_AI_BASE_URL`                         | OpenAI-compatible AI provider base URL                                                            | (Required)                                 |
+| `ESCRUTA_AI_API_KEY`                          | AI provider API key                                                                               | (Required)                                 |
+| `ESCRUTA_AI_MODEL`                            | Chat/generation model ID                                                                          | (Required)                                 |
+| `ESCRUTA_AI_SESSION_HEADER`                   | Optional custom session/routing header name                                                       |                                            |
+| `ESCRUTA_AI_SESSION_ID`                       | Value for the custom session header                                                               |                                            |
+| `ESCRUTA_EMBEDDING_MODEL`                     | OpenAI-compatible embedding model ID                                                              | (Required)                                 |
+| `ESCRUTA_EMBEDDING_BASE_URL`                  | Optional embeddings base URL (defaults to `ESCRUTA_AI_BASE_URL`)                                  | `ESCRUTA_AI_BASE_URL`                      |
+| `ESCRUTA_EMBEDDING_API_KEY`                   | Optional embeddings API key (defaults to `ESCRUTA_AI_API_KEY`)                                    | `ESCRUTA_AI_API_KEY`                       |
+| `ESCRUTA_EMBEDDING_DIMENSIONS`                | Vector dimensionality for SurrealDB's vector index (forwarded as `dimensions` when set)           | `1536`                                     |
+| `ESCRUTA_EMBEDDING_INDEX_TYPE`                | SurrealDB 4 vector index type (`HNSW` or `DISKANN`)                                               | `HNSW`                                     |
+| `ESCRUTA_EMBEDDING_BATCH_SIZE`                | Chunks per `/v1/embeddings` batch request (`1..=256`)                                             | `64`                                       |
+| `ESCRUTA_MAIL_FROM`                           | Sender address configured in Cloudflare Email Service                                             | `noreply@escruta.com`                      |
+| `ESCRUTA_MAIL_LOG_CODE`                       | Log verification code at INFO when email transport is unconfigured                                | `true` (`false` in `cloudflare.config.ts`) |
+| `ESCRUTA_CF_ACCOUNT_ID`                       | Optional Cloudflare Account ID for Email Service REST API (standalone mode)                       |                                            |
+| `ESCRUTA_CF_API_TOKEN`                        | Optional Cloudflare API token for Email Service REST API (standalone mode)                        |                                            |
+| `ESCRUTA_WS_TICKET_TTL_SECONDS`               | Short-lived WebSocket auth ticket lifetime (seconds)                                              | `60`                                       |
+| `ESCRUTA_SESSION_EXPIRATION_SECONDS`          | Access token expiration interval (seconds)                                                        | `3600`                                     |
+| `ESCRUTA_AUTH_CODE_LENGTH`                    | Email OTP length (digits)                                                                         | `6`                                        |
+| `ESCRUTA_AUTH_CODE_TTL_SECONDS`               | Email OTP lifetime (seconds)                                                                      | `600`                                      |
+| `ESCRUTA_AUTH_CODE_MAX_ATTEMPTS`              | Max OTP verification attempts                                                                     | `5`                                        |
+| `ESCRUTA_AUTH_VERIFICATION_TOKEN_TTL_SECONDS` | Registration verification token lifetime (seconds)                                                | `900`                                      |
+| `ESCRUTA_JOBS_SUMMARY_PARALLELISM`            | Parallel AI calls per source summary                                                              | `5`                                        |
+| `ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS`             | Max chunks sampled per large source summary                                                       | `12`                                       |
+| `ESCRUTA_GRAPH_RAG_ENABLED`                   | Enable background Knowledge Graph indexing (`INDEX_GRAPH`) and Agentic GraphRAG tools             | `true`                                     |
+| `ESCRUTA_GRAPH_RAG_MAX_CHUNKS`                | Max chunks sampled per source for LLM entity/relation extraction (`1..=200`)                      | `24`                                       |
+| `ESCRUTA_GRAPH_RAG_PARALLELISM`               | Parallel LLM extraction windows per `INDEX_GRAPH` job (`1..=16`)                                  | `4`                                        |
+| `ESCRUTA_RATE_LIMIT_ENABLED`                  | Enable SurrealDB-backed rate limiting                                                             | `true`                                     |
+| `ESCRUTA_RATE_LIMIT_AUTH`                     | Auth requests per window                                                                          | `10`                                       |
+| `ESCRUTA_RATE_LIMIT_CHAT`                     | Chat/tool requests per window                                                                     | `30`                                       |
+| `ESCRUTA_RATE_LIMIT_WINDOW`                   | Rate limit window in seconds                                                                      | `60`                                       |
+| `ESCRUTA_LOG_FORMAT`                          | Log format (`json` in Containers, `pretty` locally)                                               | `pretty`                                   |
+| `RUST_LOG`                                    | Tracing filter (`info`, `escruta_core=debug`, etc.)                                               | `info`                                     |
