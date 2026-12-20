@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
+use crate::models::ReasoningEffort;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
@@ -101,6 +102,7 @@ pub struct AiCompletionRequest {
     pub messages: Vec<AiMessage>,
     pub tools: Vec<AiToolDefinition>,
     pub json_mode: bool,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -164,11 +166,12 @@ impl OpenAiProvider {
     }
 
     fn build_request_body(&self, req: &AiCompletionRequest, stream: bool) -> Value {
+        let effort = req.reasoning_effort.unwrap_or(ReasoningEffort::Low);
         let mut body = serde_json::json!({
             "model": self.model,
             "messages": req.messages,
             "temperature": 0.5,
-            "reasoning_effort": "low",
+            "reasoning_effort": effort.as_api_str(),
             "stream": stream,
         });
 
@@ -526,6 +529,7 @@ pub async fn complete_structured<T: DeserializeOwned>(
             messages,
             tools: Vec::new(),
             json_mode: true,
+            reasoning_effort: None,
         })
         .await?;
 

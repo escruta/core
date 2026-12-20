@@ -319,6 +319,42 @@ pub enum SignalSource {
     Questionnaire,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    #[default]
+    #[serde(alias = "LOW")]
+    Low,
+    #[serde(alias = "MEDIUM")]
+    Medium,
+    #[serde(alias = "HIGH")]
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+    }
+
+    pub fn max_tool_rounds(self) -> usize {
+        match self {
+            ReasoningEffort::Low => 10,
+            ReasoningEffort::Medium => 16,
+            ReasoningEffort::High => 24,
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_api_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SignalOutcome {

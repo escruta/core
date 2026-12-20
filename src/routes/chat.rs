@@ -4,7 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AgentStep, ChatMode, ChatReplyMessage, ChatRequest, CitedSource, ConversationRow,
     ConversationStatus, DbConversation, DbNotebook, DbSourceSummary, EditMessageRequest,
-    ExampleQuestions, JobStartedResponse, NotebookRow, NotebookSummaryDTO,
+    ExampleQuestions, JobStartedResponse, NotebookRow, NotebookSummaryDTO, ReasoningEffort,
     RegenerateMessageRequest, SourceResponseDTO, SourceStatus, SourceSummaryRow,
 };
 use crate::services::agent_tools::NotebookAgentToolset;
@@ -30,7 +30,6 @@ use uuid::Uuid;
 
 const MAX_MANIFEST_SOURCES: usize = 40;
 const DEFAULT_HISTORY_MESSAGES: usize = 20;
-const MAX_AGENT_TOOL_ROUNDS: usize = 16;
 
 static SURROUNDING_QUOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["']|["']$"#).unwrap());
 static MULTI_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
@@ -337,16 +336,19 @@ async fn chat_sync(
     .await?;
 
     let tools = toolset.tool_definitions();
+    let reasoning_effort = req.reasoning_effort.unwrap_or_default();
+    let max_rounds = reasoning_effort.max_tool_rounds();
     let mut answer_builder = String::new();
     let mut got_response = false;
 
-    for _round in 0..MAX_AGENT_TOOL_ROUNDS {
+    for _round in 0..max_rounds {
         let resp = state
             .ai
             .complete(AiCompletionRequest {
                 messages: messages.clone(),
                 tools: tools.clone(),
                 json_mode: false,
+                reasoning_effort: Some(reasoning_effort),
             })
             .await?;
         got_response = true;
@@ -494,6 +496,7 @@ async fn chat_stream(
             mode,
             response_detail: req.response_detail,
             custom_instructions: req.custom_instructions,
+            reasoning_effort: req.reasoning_effort.unwrap_or_default(),
         },
     )
     .await
@@ -541,6 +544,7 @@ async fn edit_message_stream(
             mode,
             response_detail: req.response_detail,
             custom_instructions: req.custom_instructions,
+            reasoning_effort: req.reasoning_effort.unwrap_or_default(),
         },
     )
     .await
@@ -599,6 +603,10 @@ async fn regenerate_message_stream(
         .unwrap_or_else(|| ChatMode::from_db_str(&conv.mode));
     let response_detail = req.as_ref().and_then(|r| r.response_detail.clone());
     let custom_instructions = req.as_ref().and_then(|r| r.custom_instructions.clone());
+    let reasoning_effort = req
+        .as_ref()
+        .and_then(|r| r.reasoning_effort)
+        .unwrap_or_default();
 
     execute_stream_chat(
         state,
@@ -615,6 +623,7 @@ async fn regenerate_message_stream(
             mode,
             response_detail,
             custom_instructions,
+            reasoning_effort,
         },
     )
     .await
@@ -633,6 +642,7 @@ struct StreamChatParams {
     mode: ChatMode,
     response_detail: Option<String>,
     custom_instructions: Option<String>,
+    reasoning_effort: ReasoningEffort,
 }
 
 async fn execute_stream_chat(
@@ -724,11 +734,12 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
     };
 
     let tools = toolset.tool_definitions();
+    let max_rounds = params.reasoning_effort.max_tool_rounds();
     let mut accumulated_text = String::new();
     let mut cancelled = false;
     let mut stream_err: Option<String> = None;
 
-    for _round in 0..MAX_AGENT_TOOL_ROUNDS {
+    for _round in 0..max_rounds {
         if sink.is_closed() {
             cancelled = true;
             break;
@@ -740,6 +751,7 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
                 messages: messages.clone(),
                 tools: tools.clone(),
                 json_mode: false,
+                reasoning_effort: Some(params.reasoning_effort),
             })
             .await
         {

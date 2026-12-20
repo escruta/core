@@ -643,6 +643,7 @@ pub struct ChatRequest {
     pub mode: Option<ChatMode>,
     pub response_detail: Option<String>,
     pub custom_instructions: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -653,6 +654,7 @@ pub struct EditMessageRequest {
     pub mode: Option<ChatMode>,
     pub response_detail: Option<String>,
     pub custom_instructions: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -662,6 +664,7 @@ pub struct RegenerateMessageRequest {
     pub mode: Option<ChatMode>,
     pub response_detail: Option<String>,
     pub custom_instructions: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

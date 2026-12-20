@@ -958,6 +958,7 @@ impl SourceJobService {
                 ],
                 tools: Vec::new(),
                 json_mode: false,
+                reasoning_effort: None,
             })
             .await?;
         Ok(resp.content)
