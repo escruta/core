@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::db::{rid_rate_limit, Db};
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
-use rand::Rng;
+use rand::RngExt;
 use uuid::Uuid;
 
 /// Stateless SurrealDB-backed fixed-window rate limiter with inline probabilistic

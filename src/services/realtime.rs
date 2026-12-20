@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::services::storage::INTERNAL_SECRET_HEADER;
 use async_trait::async_trait;
 use chrono::Utc;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

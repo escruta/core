@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, DbAuthLevel, EmbeddingIndexType};
 use chrono::{DateTime, Utc};
-use rand::Rng;
+use rand::RngExt;
 use std::sync::Arc;
 use std::time::Duration;
 use surrealdb::engine::any::{self, Any};

@@ -11,7 +11,7 @@ use crate::services::token::{hash_sha256_hex, TokenService};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use std::sync::Arc;
 use uuid::Uuid;
 
