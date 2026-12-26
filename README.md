@@ -30,6 +30,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the serverless principles e
 - Docker (for building/running Cloudflare Containers and optional local SurrealDB 4)
 - A **SurrealDB Earth** instance (recommended) or local SurrealDB 4 via `docker compose up -d`
 - An OpenAI-compatible AI API
+- **TinyFish** API key (`ESCRUTA_TINYFISH_API_KEY`, URL extraction + web search; uploaded files are parsed locally)
 
 ### Run locally
 

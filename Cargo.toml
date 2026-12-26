@@ -21,6 +21,7 @@ surrealdb = { version = "4.1", default-features = false, features = [
 ] }
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
+  "query",
   "stream",
   "gzip",
   "brotli",

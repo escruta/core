@@ -19,6 +19,7 @@ use crate::services::source_jobs::SourceJobService;
 use crate::services::storage::BlobStorage;
 use crate::services::token::TokenService;
 use crate::services::tools_generation::ToolsGenerationService;
+use crate::services::web_search::{WebSearchService, build_web_search_service};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub struct AppState {
     pub ai: Arc<dyn AiProvider>,
     pub embedding: Arc<dyn EmbeddingProvider>,
     pub extractor: Arc<dyn ContentExtractor>,
+    pub web_search: Option<Arc<dyn WebSearchService>>,
     pub email_sender: Arc<dyn EmailSender>,
     pub token_service: TokenService,
     pub rate_limit: RateLimitService,
@@ -74,8 +76,7 @@ impl AppState {
         let retrieval = RetrievalService::new(db.clone(), embedding.clone());
         let graph_rag = GraphRagService::new(db.clone(), ai.clone(), embedding.clone(), &config);
         let notebook_context = NotebookContextService::new(db.clone(), retrieval.clone());
-        let example_questions =
-            ExampleQuestionService::new(notebook_context.clone(), ai.clone());
+        let example_questions = ExampleQuestionService::new(notebook_context.clone(), ai.clone());
         let learning_memory = LearningMemoryService::new(db.clone(), realtime.clone());
         let chat_messages = ChatMessageService::new(db.clone());
         let source_jobs = SourceJobService::new(
@@ -100,6 +101,7 @@ impl AppState {
             realtime.clone(),
             ai.clone(),
         );
+        let web_search = build_web_search_service(&config);
 
         Self {
             config: Arc::new(config),
@@ -109,6 +111,7 @@ impl AppState {
             ai,
             embedding,
             extractor,
+            web_search,
             email_sender,
             token_service,
             rate_limit,

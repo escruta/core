@@ -48,5 +48,12 @@
 | `ESCRUTA_RATE_LIMIT_AUTH`                     | Auth requests per window                                                                          | `10`                                       |
 | `ESCRUTA_RATE_LIMIT_CHAT`                     | Chat/tool requests per window                                                                     | `30`                                       |
 | `ESCRUTA_RATE_LIMIT_WINDOW`                   | Rate limit window in seconds                                                                      | `60`                                       |
+| `ESCRUTA_TINYFISH_API_KEY`                    | TinyFish API key for TinyFetch (URL extraction) and TinySearch (web search)                       |                                            |
+| `ESCRUTA_TINYFISH_FETCH_URL`                  | TinyFish TinyFetch endpoint override                                                              | `https://api.fetch.tinyfish.ai`            |
+| `ESCRUTA_TINYFISH_SEARCH_URL`                 | TinyFish TinySearch endpoint override                                                             | `https://api.search.tinyfish.ai`           |
+| `ESCRUTA_WEB_SEARCH_ENABLED`                  | Expose agent `webSearch` / `fetchUrl` tools when the TinyFish API key is configured               | `true`                                     |
+| `ESCRUTA_WEB_SEARCH_MAX_RESULTS`              | Maximum web results returned per search (`1..=10`)                                                | `5`                                        |
+| `ESCRUTA_WEB_SEARCH_LOCATION`                 | Optional TinySearch country hint (e.g. `ES`, `US`)                                                |                                            |
+| `ESCRUTA_WEB_SEARCH_LANGUAGE`                 | Optional TinySearch language hint (e.g. `es`, `en`)                                               |                                            |
 | `ESCRUTA_LOG_FORMAT`                          | Log format (`json` in Containers, `pretty` locally)                                               | `pretty`                                   |
 | `RUST_LOG`                                    | Tracing filter (`info`, `escruta_core=debug`, etc.)                                               | `info`                                     |

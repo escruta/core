@@ -6,14 +6,17 @@ use crate::models::{
 };
 use crate::services::agent_trace::AgentTraceRecorder;
 use crate::services::ai::{AiFunctionDefinition, AiToolDefinition};
+use crate::services::extractor::ContentExtractor;
 use crate::services::graph_rag::{GraphEntityInfo, GraphRagService, GraphRelationInfo};
 use crate::services::learning_memory::{normalize_concept_list, LearningMemoryService};
 use crate::services::math_eval;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::retrieval::{RetrievalService, RetrievedDocument};
+use crate::services::web_search::WebSearchService;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use surrealdb::types::RecordId;
 use uuid::Uuid;
 
@@ -27,6 +30,8 @@ const DEFAULT_SURROUNDING_WINDOW: i32 = 2;
 const MAX_SURROUNDING_WINDOW: i32 = 4;
 const MAX_LIST_SOURCES: usize = 50;
 const MAX_EXACT_PHRASE_LENGTH: usize = 200;
+const MAX_WEB_SEARCH_QUERY_LENGTH: usize = 1_000;
+const MAX_FETCHED_WEB_PAGE_CHARS: usize = 24_000;
 
 /// Per-request toolset exposed to the chat model so conversations execute as an
 /// observable, multistep research/tutoring agent grounded in notebook sources.
@@ -41,6 +46,9 @@ pub struct NotebookAgentToolset {
     graph_rag: GraphRagService,
     notebook_context: NotebookContextService,
     learning_memory: LearningMemoryService,
+    extractor: Arc<dyn ContentExtractor>,
+    web_search: Option<Arc<dyn WebSearchService>>,
+    web_search_max_results: usize,
     trace_recorder: AgentTraceRecorder,
     collected_order: Mutex<Vec<String>>,
     collected_docs: Mutex<HashMap<String, RetrievedDocument>>,
@@ -59,6 +67,9 @@ impl NotebookAgentToolset {
         graph_rag: GraphRagService,
         notebook_context: NotebookContextService,
         learning_memory: LearningMemoryService,
+        extractor: Arc<dyn ContentExtractor>,
+        web_search: Option<Arc<dyn WebSearchService>>,
+        web_search_max_results: usize,
         trace_recorder: AgentTraceRecorder,
     ) -> Self {
         Self {
@@ -72,6 +83,9 @@ impl NotebookAgentToolset {
             graph_rag,
             notebook_context,
             learning_memory,
+            extractor,
+            web_search,
+            web_search_max_results: web_search_max_results.clamp(1, 10),
             trace_recorder,
             collected_order: Mutex::new(Vec::new()),
             collected_docs: Mutex::new(HashMap::new()),
@@ -239,6 +253,49 @@ impl NotebookAgentToolset {
                 }),
             ),
         ];
+
+        if self.web_search.is_some() {
+            defs.push(tool_def(
+                "webSearch",
+                "Search the public web for current, external, or additional information not covered by the notebook sources. Returns ranked results with titles, URLs, and snippets. Use fetchUrl afterwards to read the most relevant pages in full.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Focused web search query with keywords or a question"
+                        },
+                        "maxResults": {
+                            "type": "integer",
+                            "description": "Optional number of web results to return (1 to the configured maximum, typically 5)"
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "Brief explanation of what you are looking for on the web and why"
+                        }
+                    },
+                    "required": ["query"]
+                }),
+            ));
+            defs.push(tool_def(
+                "fetchUrl",
+                "Fetch a public web page by URL and return its clean main content as Markdown. Use this to read a full page found through webSearch, a citation URL, or a URL provided by the user.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "The HTTP(S) URL of the web page to read"
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "Brief explanation of why you are reading this page"
+                        }
+                    },
+                    "required": ["url"]
+                }),
+            ));
+        }
 
         if self.graph_rag_enabled {
             defs.push(tool_def(
@@ -413,6 +470,17 @@ impl NotebookAgentToolset {
                 let expression = arg_str(&args, "expression").unwrap_or_default();
                 let rationale = arg_str(&args, "rationale");
                 self.calculate(&expression, rationale.as_deref())
+            }
+            "webSearch" if self.web_search.is_some() => {
+                let query = arg_str(&args, "query").unwrap_or_default();
+                let max_results = arg_i32(&args, "maxResults");
+                let rationale = arg_str(&args, "rationale");
+                self.search_web(&query, max_results, rationale.as_deref()).await
+            }
+            "fetchUrl" if self.web_search.is_some() => {
+                let url = arg_str(&args, "url").unwrap_or_default();
+                let rationale = arg_str(&args, "rationale");
+                self.fetch_url(&url, rationale.as_deref()).await
             }
             "searchKnowledgeGraph" if self.graph_rag_enabled => {
                 let query = arg_str(&args, "query");
@@ -1253,6 +1321,177 @@ impl NotebookAgentToolset {
                 format!("Could not evaluate expression: {err}")
             }
         }
+    }
+
+    pub async fn search_web(
+        &self,
+        query: &str,
+        max_results: Option<i32>,
+        rationale: Option<&str>,
+    ) -> String {
+        let clean_query = query.trim();
+        let detail = if clean_query.is_empty() {
+            "Web search".to_string()
+        } else {
+            clean_query.to_string()
+        };
+        let step_id = self.trace_recorder.start_step(
+            "search",
+            "Searching the web",
+            Some(detail),
+            clean_text(rationale),
+        );
+
+        if clean_query.is_empty() {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Empty search query".to_string()));
+            return "Web search query cannot be empty.".to_string();
+        }
+        if clean_query.chars().count() > MAX_WEB_SEARCH_QUERY_LENGTH {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Query too long".to_string()));
+            return format!(
+                "Web search query must be at most {MAX_WEB_SEARCH_QUERY_LENGTH} characters."
+            );
+        }
+
+        let Some(service) = self.web_search.as_ref() else {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Web search unavailable".to_string()));
+            return "Web search is not configured for this deployment.".to_string();
+        };
+
+        let ceiling = self.web_search_max_results.clamp(1, 10) as i32;
+        let limit = max_results.unwrap_or(ceiling).clamp(1, ceiling) as usize;
+        let clean_rationale = clean_text(rationale);
+
+        let results = match service
+            .search(clean_query, limit, clean_rationale.as_deref())
+            .await
+        {
+            Ok(results) => results,
+            Err(err) => {
+                self.trace_recorder
+                    .fail_step(&step_id, Some("Web search failed".to_string()));
+                return format!("Web search failed: {err}");
+            }
+        };
+
+        if results.is_empty() {
+            self.trace_recorder.complete_step(
+                &step_id,
+                Some("No web results found".to_string()),
+                Some(Vec::new()),
+            );
+            return format!("No web results were found for: \"{clean_query}\".");
+        }
+
+        let titles: Vec<String> = results
+            .iter()
+            .take(4)
+            .map(|result| result.title.clone())
+            .collect();
+        self.trace_recorder.complete_step(
+            &step_id,
+            Some(format!(
+                "Found {} web result{}",
+                results.len(),
+                if results.len() == 1 { "" } else { "s" }
+            )),
+            Some(titles),
+        );
+
+        let mut out = format!(
+            "Web search results for \"{clean_query}\" ({}):\n",
+            service.provider_name()
+        );
+        for (idx, result) in results.iter().enumerate() {
+            out.push_str(&format!("\n{}. {}\n   URL: {}\n", idx + 1, result.title, result.url));
+            if let Some(site) = result.site_name.as_deref() {
+                out.push_str(&format!("   Source: {site}\n"));
+            }
+            if let Some(date) = result.published_date.as_deref() {
+                out.push_str(&format!("   Published: {date}\n"));
+            }
+            if !result.snippet.is_empty() {
+                out.push_str(&format!("   Snippet: {}\n", result.snippet));
+            }
+        }
+        out.push_str(
+            "\nUse fetchUrl with a result URL to read the full page when the snippet is not enough. Cite web sources inline as Markdown links using their URL.",
+        );
+        out
+    }
+
+    pub async fn fetch_url(&self, url: &str, rationale: Option<&str>) -> String {
+        let clean_url = url.trim();
+        let detail = if clean_url.is_empty() {
+            "Web page".to_string()
+        } else {
+            clean_url.to_string()
+        };
+        let step_id = self.trace_recorder.start_step(
+            "read",
+            "Reading web page",
+            Some(detail),
+            clean_text(rationale),
+        );
+
+        if clean_url.is_empty() {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Empty URL".to_string()));
+            return "URL cannot be empty.".to_string();
+        }
+        if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+            self.trace_recorder
+                .fail_step(&step_id, Some("Unsupported URL scheme".to_string()));
+            return "Only HTTP(S) URLs are supported.".to_string();
+        }
+
+        let response = match self.extractor.extract_url(clean_url).await {
+            Ok(response) => response,
+            Err(err) => {
+                self.trace_recorder
+                    .fail_step(&step_id, Some("Page extraction failed".to_string()));
+                return format!("Could not read web page: {err}");
+            }
+        };
+
+        let content = response.content.unwrap_or_default();
+        let content = content.trim();
+        if content.is_empty() {
+            self.trace_recorder
+                .fail_step(&step_id, Some("No readable content".to_string()));
+            return format!("No readable content could be extracted from: {clean_url}");
+        }
+
+        let title = resolve_title(response.title.as_deref());
+        let total_chars = content.chars().count();
+        let truncated = total_chars > MAX_FETCHED_WEB_PAGE_CHARS;
+        let content: String = if truncated {
+            content.chars().take(MAX_FETCHED_WEB_PAGE_CHARS).collect()
+        } else {
+            content.to_string()
+        };
+
+        self.trace_recorder.complete_step_with_detail(
+            &step_id,
+            Some(title.clone()),
+            Some(if truncated {
+                format!("Loaded {MAX_FETCHED_WEB_PAGE_CHARS} of {total_chars} chars")
+            } else {
+                format!("Loaded {total_chars} chars")
+            }),
+            Some(vec![title.clone()]),
+        );
+
+        let mut out = format!("Title: {title}\nURL: {clean_url}\n\n{content}");
+        if truncated {
+            out.push_str(
+                "\n\n[Content truncated to fit the context window. Cite the URL above.]",
+            );
+        }
+        out
     }
 
     pub async fn search_knowledge_graph(

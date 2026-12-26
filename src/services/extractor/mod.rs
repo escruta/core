@@ -1,18 +1,20 @@
 mod clean;
 mod html;
-mod http;
 mod office;
 mod pdf;
 mod text;
+mod tinyfish;
 
+use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::ExtractorResponse;
 use async_trait::async_trait;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
-use url::Url;
 
 const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(120);
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(150);
 
 const SUPPORTED_TYPES: &[&str] = &[
     "application/pdf",
@@ -47,44 +49,38 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     ".pptx",
 ];
 
-const HTML_MIME_TYPES: &[&str] = &["text/html", "application/xhtml+xml"];
-const PDF_MIME_TYPES: &[&str] = &["application/pdf", "application/x-pdf"];
-const TEXT_MIME_TYPES: &[&str] = &["text/plain", "text/markdown", "text/x-markdown"];
-
 #[async_trait]
 pub trait ContentExtractor: Send + Sync {
     async fn extract_bytes(&self, bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse>;
     async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse>;
 }
 
-#[derive(Clone)]
-pub struct NativeContentExtractor {
-    client: reqwest::Client,
-    allow_private_ips: bool,
+#[async_trait]
+trait UrlExtractor: Send + Sync {
+    async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse>;
 }
 
-impl NativeContentExtractor {
-    pub fn new() -> anyhow::Result<Self> {
-        let client = http::build_http_client(false)?;
-        Ok(Self {
-            client,
-            allow_private_ips: false,
-        })
-    }
+/// Content extractor that delegates URL extraction to TinyFish TinyFetch and parses
+/// uploaded files locally in Rust.
+pub struct ServiceContentExtractor {
+    url_extractor: Arc<dyn UrlExtractor>,
+}
 
-    #[cfg(test)]
-    pub(crate) fn new_allow_private_ips() -> anyhow::Result<Self> {
-        let client = http::build_http_client(true)?;
-        Ok(Self {
-            client,
-            allow_private_ips: true,
-        })
+impl ServiceContentExtractor {
+    fn new(url_extractor: Arc<dyn UrlExtractor>) -> Self {
+        Self { url_extractor }
     }
 }
 
 #[async_trait]
-impl ContentExtractor for NativeContentExtractor {
+impl ContentExtractor for ServiceContentExtractor {
     async fn extract_bytes(&self, bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse> {
+        if bytes.is_empty() {
+            return Err(AppError::BadRequest(
+                "Uploaded file cannot be empty".to_string(),
+            ));
+        }
+
         let filename_owned = filename.to_string();
 
         let (title, content) = tokio::time::timeout(
@@ -113,32 +109,38 @@ impl ContentExtractor for NativeContentExtractor {
     }
 
     async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse> {
-        let fetched = http::fetch_url(&self.client, url, self.allow_private_ips).await?;
-
-        let (title, content) = tokio::time::timeout(
-            EXTRACTION_TIMEOUT,
-            tokio::task::spawn_blocking(move || extract_fetched_url(fetched)),
-        )
-        .await
-        .map_err(|_| {
-            AppError::Internal(anyhow::anyhow!(
-                "URL extraction timed out after {}s",
-                EXTRACTION_TIMEOUT.as_secs()
-            ))
-        })?
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Extraction task failed: {e}")))??;
-
-        if content.trim().is_empty() {
+        let response = self.url_extractor.extract_url(url).await?;
+        if response
+            .content
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
             return Err(AppError::Internal(anyhow::anyhow!(
                 "No readable content could be extracted from the provided URL"
             )));
         }
-
-        Ok(ExtractorResponse {
-            title,
-            content: Some(content),
-        })
+        Ok(response)
     }
+}
+
+/// Builds the TinyFish-backed content extractor. Missing API keys do not abort startup;
+/// extraction requests fail with a clear configuration error until the key is provided.
+pub fn build_content_extractor(config: &AppConfig) -> anyhow::Result<Arc<dyn ContentExtractor>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(SERVICE_TIMEOUT)
+        .user_agent("escruta-core/0.1")
+        .build()?;
+
+    let url_extractor: Arc<dyn UrlExtractor> = Arc::new(tinyfish::TinyFishFetchClient::new(
+        client,
+        config.tinyfish_api_key.clone(),
+        config.tinyfish_fetch_url.clone(),
+    ));
+
+    Ok(Arc::new(ServiceContentExtractor::new(url_extractor)))
 }
 
 pub fn is_supported_file_type(content_type: Option<&str>, filename: Option<&str>) -> bool {
@@ -153,13 +155,24 @@ pub fn is_supported_file_type(content_type: Option<&str>, filename: Option<&str>
             return true;
         }
     }
-    if let Some(name) = filename
-        && let Some(dot_idx) = name.rfind('.')
-    {
-        let ext = name[dot_idx..].to_ascii_lowercase();
-        return SUPPORTED_EXTENSIONS.contains(&ext.as_str());
+    if let Some(name) = filename {
+        let ext = file_extension(name);
+        if !ext.is_empty() {
+            return SUPPORTED_EXTENSIONS.contains(&ext.as_str());
+        }
     }
     false
+}
+
+fn file_extension(filename: &str) -> String {
+    let base = Path::new(filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(filename);
+    match base.rfind('.') {
+        Some(idx) if idx > 0 => base[idx..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
 }
 
 fn split_stem_and_ext(filename: &str) -> (Option<String>, String) {
@@ -215,66 +228,75 @@ fn extract_file_bytes(bytes: Vec<u8>, filename: &str) -> AppResult<(Option<Strin
     )))
 }
 
-fn extract_fetched_url(fetched: http::FetchedUrl) -> AppResult<(Option<String>, String)> {
-    let (url_stem, url_ext) = Url::parse(&fetched.final_url)
-        .ok()
-        .and_then(|u| u.path_segments()?.next_back().map(str::to_string))
-        .filter(|seg| !seg.is_empty())
-        .map(|seg| split_stem_and_ext(&seg))
-        .unwrap_or((None, String::new()));
-
-    let fallback_ref = url_stem.as_deref();
-    let mime = fetched.content_type.as_str();
-    let charset = fetched.charset.as_deref();
-
-    // 1. PDF
-    if PDF_MIME_TYPES.contains(&mime) || url_ext == ".pdf" || is_pdf_magic(&fetched.bytes) {
-        return pdf::extract_pdf_bytes(fetched.bytes, fallback_ref);
-    }
-
-    // 2. HTML
-    let is_html = if !mime.is_empty() {
-        HTML_MIME_TYPES.contains(&mime)
-    } else {
-        matches!(url_ext.as_str(), "" | ".html" | ".htm")
-    };
-    if is_html {
-        let html_text = clean::decode_text_bytes(&fetched.bytes, charset);
-        let (title, content) = html::extract_html(&html_text, &fetched.final_url);
-        return Ok((title.or_else(|| clean::clean_title(fallback_ref)), content));
-    }
-
-    // 3. Microsoft Office documents
-    if let Some(office_fmt) = office::detect_office_format(Some(mime), Some(&url_ext)) {
-        return office::extract_office_bytes(fetched.bytes, office_fmt, fallback_ref);
-    }
-
-    // 4. CSV
-    if mime == "text/csv" || url_ext == ".csv" {
-        return Ok(text::extract_csv(&fetched.bytes, charset, fallback_ref));
-    }
-
-    // 5. Plain text / Markdown
-    if TEXT_MIME_TYPES.contains(&mime) || matches!(url_ext.as_str(), ".txt" | ".md" | ".markdown") {
-        return Ok(text::extract_plain_text(&fetched.bytes, charset, fallback_ref));
-    }
-
-    Err(AppError::Internal(anyhow::anyhow!(
-        "Unsupported remote content type: '{}'",
-        if mime.is_empty() { "unknown" } else { mime }
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::header;
-    use axum::routing::get;
-    use axum::Router;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Captured {
+        tinyfish_key: Option<String>,
+        tinyfish_body: Option<Value>,
+    }
+
+    async fn spawn_tinyfish_mock() -> (String, Arc<Mutex<Captured>>) {
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        let app = Router::new()
+            .route(
+                "/fetch",
+                post(
+                    |State(captured): State<Arc<Mutex<Captured>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let mut cap = captured.lock();
+                        cap.tinyfish_key = headers
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        cap.tinyfish_body = Some(body);
+                        Json(json!({
+                            "results": [{
+                                "url": "https://example.com/article",
+                                "final_url": "https://example.com/article",
+                                "title": "TinyFish Article",
+                                "text": "# Heading\n\nClean markdown from TinyFish."
+                            }],
+                            "errors": []
+                        }))
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/fetch"), captured)
+    }
+
+    fn build_extractor(tinyfish_fetch_url: &str) -> Arc<dyn ContentExtractor> {
+        let client = reqwest::Client::new();
+        let url_extractor: Arc<dyn UrlExtractor> = Arc::new(tinyfish::TinyFishFetchClient::new(
+            client,
+            "tf-test-key".to_string(),
+            tinyfish_fetch_url.to_string(),
+        ));
+        Arc::new(ServiceContentExtractor::new(url_extractor))
+    }
 
     #[test]
     fn supported_file_types_excludes_audio_and_allows_documents() {
-        assert!(is_supported_file_type(Some("application/pdf"), Some("a.pdf")));
+        assert!(is_supported_file_type(
+            Some("application/pdf"),
+            Some("a.pdf")
+        ));
         assert!(is_supported_file_type(None, Some("paper.docx")));
         assert!(is_supported_file_type(None, Some("slides.pptx")));
         assert!(is_supported_file_type(None, Some("sheet.xlsx")));
@@ -283,83 +305,77 @@ mod tests {
         assert!(is_supported_file_type(None, Some("legacy.ppt")));
         assert!(is_supported_file_type(None, Some("notes.md")));
         assert!(is_supported_file_type(None, Some("data.csv")));
-        assert!(is_supported_file_type(Some("text/html; charset=utf-8"), None));
+        assert!(is_supported_file_type(
+            Some("text/html; charset=utf-8"),
+            None
+        ));
 
         // Audio formats are intentionally unsupported
-        assert!(!is_supported_file_type(Some("audio/mpeg"), Some("podcast.mp3")));
-        assert!(!is_supported_file_type(Some("audio/wav"), Some("voice.wav")));
+        assert!(!is_supported_file_type(
+            Some("audio/mpeg"),
+            Some("podcast.mp3")
+        ));
+        assert!(!is_supported_file_type(
+            Some("audio/wav"),
+            Some("voice.wav")
+        ));
         assert!(!is_supported_file_type(None, Some("audio.mp3")));
         assert!(!is_supported_file_type(None, Some("audio.wav")));
     }
 
     #[tokio::test]
-    async fn extracts_html_and_csv_from_local_http_server() {
-        let app = Router::new()
-            .route(
-                "/article",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                        r#"<!doctype html><html><head><title>Rust Extraction</title></head><body>
-                        <article>
-                            <h1>Native Rust Extraction</h1>
-                            <p>Moving document extraction directly into Escruta Core eliminates network hops, simplifies deployment, and improves throughput for PDF, Office, and HTML documents.</p>
-                            <p>Readability and Trafilatura heuristics remove boilerplate navigation while preserving structured Markdown content.</p>
-                        </article>
-                        </body></html>"#,
-                    )
-                }),
-            )
-            .route(
-                "/data.csv",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
-                        "Language,Speed\nRust,Fast\n",
-                    )
-                }),
-            );
+    async fn tinyfish_fetch_extracts_url_markdown() {
+        let (url, captured) = spawn_tinyfish_mock().await;
+        let extractor = build_extractor(&url);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let extractor = NativeContentExtractor::new_allow_private_ips().unwrap();
-
-        let html_res = extractor
-            .extract_url(&format!("http://{addr}/article"))
+        let response = extractor
+            .extract_url("https://example.com/article")
             .await
-            .expect("extract html url");
-        assert_eq!(html_res.title.as_deref(), Some("Native Rust Extraction"));
-        let html_content = html_res.content.unwrap();
-        assert!(html_content.contains("eliminates network hops"));
+            .expect("extract url via TinyFish");
 
-        let csv_res = extractor
-            .extract_url(&format!("http://{addr}/data.csv"))
-            .await
-            .expect("extract csv url");
-        assert_eq!(csv_res.title.as_deref(), Some("data"));
-        let csv_content = csv_res.content.unwrap();
-        assert!(csv_content.contains("| Language | Speed |"));
-        assert!(csv_content.contains("| Rust | Fast |"));
+        assert_eq!(response.title.as_deref(), Some("TinyFish Article"));
+        assert!(
+            response
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("Clean markdown from TinyFish.")
+        );
 
-        // Verify SSRF-protected default extractor blocks localhost
-        let ssrf_extractor = NativeContentExtractor::new().unwrap();
-        let blocked = ssrf_extractor
-            .extract_url(&format!("http://{addr}/article"))
-            .await;
-        assert!(blocked.is_err(), "SSRF protection must block 127.0.0.1");
-
-        server.abort();
+        let cap = captured.lock();
+        assert_eq!(cap.tinyfish_key.as_deref(), Some("tf-test-key"));
+        let body = cap.tinyfish_body.as_ref().unwrap();
+        assert_eq!(body["urls"][0], "https://example.com/article");
+        assert_eq!(body["format"], "markdown");
     }
 
     #[tokio::test]
-    async fn extracts_files_end_to_end_via_content_extractor_trait() {
-        let extractor = NativeContentExtractor::new().unwrap();
+    async fn rejects_unsupported_extension_without_calling_service() {
+        let extractor = build_extractor("http://127.0.0.1:9");
 
-        // 1. Real PDF bytes
+        let err = extractor
+            .extract_bytes(b"ID3fake".to_vec(), "audio.mp3")
+            .await
+            .expect_err("audio must be rejected");
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn plain_text_and_markdown_files_are_decoded_locally() {
+        let extractor = build_extractor("http://127.0.0.1:9");
+
+        let response = extractor
+            .extract_bytes(b"\xEF\xBB\xBF# Notes\r\n\r\nHello world.\r\n".to_vec(), "notes.md")
+            .await
+            .expect("markdown should decode locally");
+        assert_eq!(response.title.as_deref(), Some("Notes"));
+        assert_eq!(response.content.as_deref(), Some("# Notes\n\nHello world."));
+    }
+
+    #[tokio::test]
+    async fn native_file_parsers_extract_pdf_and_docx() {
+        let extractor = build_extractor("http://127.0.0.1:9");
+
         let mut pdf_builder = pdf_oxide::writer::DocumentBuilder::new().title("Paper Title");
         pdf_builder
             .page(pdf_oxide::writer::PageSize::Letter)
@@ -377,7 +393,6 @@ mod tests {
             .unwrap_or("")
             .contains("Native Rust PDF extraction"));
 
-        // 2. Real DOCX bytes
         let mut docx_buf = std::io::Cursor::new(Vec::new());
         office_oxide::create::create_from_markdown_to_writer(
             "# Study Notes\n\nKey takeaway from chapter 1.\n",
@@ -394,11 +409,23 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("Key takeaway from chapter 1."));
+    }
 
-        // 3. Reject unsupported audio file
-        assert!(extractor
-            .extract_bytes(b"ID3fake".to_vec(), "audio.mp3")
+    #[tokio::test]
+    async fn missing_api_key_returns_clear_configuration_error() {
+        let client = reqwest::Client::new();
+        let extractor = ServiceContentExtractor::new(Arc::new(
+            tinyfish::TinyFishFetchClient::new(
+                client,
+                String::new(),
+                "http://127.0.0.1:9".to_string(),
+            ),
+        ));
+
+        let err = extractor
+            .extract_url("https://example.com")
             .await
-            .is_err());
+            .expect_err("missing key must fail");
+        assert!(err.to_string().contains("ESCRUTA_TINYFISH_API_KEY"));
     }
 }

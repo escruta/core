@@ -4,7 +4,7 @@ use escruta_core::routes::build_router;
 use escruta_core::services::ai::OpenAiProvider;
 use escruta_core::services::email::CloudflareEmailService;
 use escruta_core::services::embedding::{build_embedding_provider, build_embeddings_url};
-use escruta_core::services::extractor::NativeContentExtractor;
+use escruta_core::services::extractor::build_content_extractor;
 use escruta_core::services::queue::{
     JobQueue, LocalChannelJobQueue, QueueJobKind, QueueJobMessage, WorkerJobQueue,
 };
@@ -91,7 +91,17 @@ async fn main() -> anyhow::Result<()> {
             "Embedding provider disabled (ESCRUTA_EMBEDDING_MODEL not set); using BM25 full-text retrieval"
         );
     }
-    let extractor = Arc::new(NativeContentExtractor::new()?);
+    let extractor = build_content_extractor(&config)?;
+    tracing::info!(
+        "Content extractor configured: URL extraction via TinyFish, uploaded files parsed locally"
+    );
+    if config.is_web_search_configured() {
+        tracing::info!("Web search configured: provider tinyfish");
+    } else {
+        tracing::warn!(
+            "Web search tools disabled: configure ESCRUTA_TINYFISH_API_KEY"
+        );
+    }
     let email_sender = Arc::new(CloudflareEmailService::new(&config)?);
 
     struct RuntimeAdapters {

@@ -16,13 +16,15 @@ pub mod queue;
 pub mod rate_limit;
 pub mod realtime;
 pub mod retrieval;
+mod service_http;
 pub mod source_jobs;
 pub mod storage;
 pub mod think_parser;
 pub mod token;
 pub mod tools_generation;
+pub mod web_search;
 
-use crate::db::{rid, Db};
+use crate::db::{Db, rid};
 use surrealdb::types::RecordId;
 use uuid::Uuid;
 

@@ -115,6 +115,16 @@ pub struct AppConfig {
     pub rate_limit_auth: i64,
     pub rate_limit_chat: i64,
     pub rate_limit_window_seconds: u64,
+    /// API key for TinyFish TinyFetch / TinySearch.
+    pub tinyfish_api_key: String,
+    pub tinyfish_fetch_url: String,
+    pub tinyfish_search_url: String,
+    /// Enable the agent web search tools (`webSearch` / `fetchUrl`) when TinyFish is configured.
+    pub web_search_enabled: bool,
+    pub web_search_max_results: usize,
+    /// Optional country/language hints forwarded to TinyFish TinySearch.
+    pub web_search_location: String,
+    pub web_search_language: String,
 }
 
 impl AppConfig {
@@ -211,6 +221,29 @@ impl AppConfig {
             rate_limit_auth: env_i64("ESCRUTA_RATE_LIMIT_AUTH", 10),
             rate_limit_chat: env_i64("ESCRUTA_RATE_LIMIT_CHAT", 30),
             rate_limit_window_seconds: env_u64("ESCRUTA_RATE_LIMIT_WINDOW", 60),
+            tinyfish_api_key: env_string("ESCRUTA_TINYFISH_API_KEY", "")
+                .trim()
+                .to_string(),
+            tinyfish_fetch_url: env_string(
+                "ESCRUTA_TINYFISH_FETCH_URL",
+                "https://api.fetch.tinyfish.ai",
+            )
+            .trim()
+            .to_string(),
+            tinyfish_search_url: env_string(
+                "ESCRUTA_TINYFISH_SEARCH_URL",
+                "https://api.search.tinyfish.ai",
+            )
+            .trim()
+            .to_string(),
+            web_search_enabled: env_bool("ESCRUTA_WEB_SEARCH_ENABLED", true),
+            web_search_max_results: env_usize("ESCRUTA_WEB_SEARCH_MAX_RESULTS", 5).clamp(1, 10),
+            web_search_location: env_string("ESCRUTA_WEB_SEARCH_LOCATION", "")
+                .trim()
+                .to_string(),
+            web_search_language: env_string("ESCRUTA_WEB_SEARCH_LANGUAGE", "")
+                .trim()
+                .to_string(),
         }
     }
 
@@ -222,6 +255,11 @@ impl AppConfig {
     /// Returns `true` when an OpenAI-compatible embedding model is configured.
     pub fn is_embeddings_enabled(&self) -> bool {
         !self.embedding_model.trim().is_empty()
+    }
+
+    /// Returns `true` when web search is enabled and the TinyFish API key is configured.
+    pub fn is_web_search_configured(&self) -> bool {
+        self.web_search_enabled && !self.tinyfish_api_key.is_empty()
     }
 
     /// Returns a clean SurrealDB 4 endpoint suitable for `surrealdb::engine::any::connect`.

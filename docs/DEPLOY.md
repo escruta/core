@@ -33,6 +33,8 @@ pnpm exec cf workers secrets update ESCRUTA_DB_PASSWORD --worker escruta-core
 pnpm exec cf workers secrets update ESCRUTA_AI_BASE_URL --worker escruta-core
 pnpm exec cf workers secrets update ESCRUTA_AI_API_KEY --worker escruta-core
 pnpm exec cf workers secrets update ESCRUTA_AI_MODEL --worker escruta-core
+# Content extraction & web search (TinyFish TinyFetch/TinySearch; uploaded files parsed locally)
+pnpm exec cf workers secrets update ESCRUTA_TINYFISH_API_KEY --worker escruta-core
 ```
 
 Point `ESCRUTA_DB_URL` at your SurrealDB Earth HTTPS endpoint (e.g. `https://<instance-id>.surrealdb.earth`). You can also upload all secrets alongside a deployment via `pnpm exec cf deploy --secrets-file .dev.vars`.
