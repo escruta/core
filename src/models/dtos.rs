@@ -644,6 +644,7 @@ pub struct ChatRequest {
     pub response_detail: Option<String>,
     pub custom_instructions: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub web_search_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -655,6 +656,7 @@ pub struct EditMessageRequest {
     pub response_detail: Option<String>,
     pub custom_instructions: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub web_search_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -665,6 +667,7 @@ pub struct RegenerateMessageRequest {
     pub response_detail: Option<String>,
     pub custom_instructions: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub web_search_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1150,10 +1153,12 @@ pub fn is_valid_email(email: &str) -> bool {
     domain.contains('.')
 }
 
-/// Validates an `https://` URL matching `@URL(protocol = "https")`.
-pub fn is_valid_https_url(raw: &str) -> bool {
+/// Validates an `http://` or `https://` URL with a host.
+pub fn is_valid_http_url(raw: &str) -> bool {
     match url::Url::parse(raw.trim()) {
-        Ok(parsed) => parsed.scheme().eq_ignore_ascii_case("https") && parsed.host_str().is_some(),
+        Ok(parsed) => {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+        }
         Err(_) => false,
     }
 }

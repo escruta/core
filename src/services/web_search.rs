@@ -6,10 +6,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use url::Url;
 
 const DEFAULT_TINYFISH_SEARCH_URL: &str = "https://api.search.tinyfish.ai";
 const MAX_RESULTS_PER_SEARCH: usize = 10;
 const MAX_SNIPPET_CHARS: usize = 1_200;
+
+fn normalize_result_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some()
+    {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("www.") {
+        let candidate = format!("https://{trimmed}");
+        if let Ok(parsed) = Url::parse(&candidate)
+            && parsed.host_str().is_some()
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -104,9 +127,7 @@ impl TinyFishWebSearch {
                         let url = item
                             .get("url")
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|url| !url.is_empty())?
-                            .to_string();
+                            .and_then(normalize_result_url)?;
                         let title = normalize_title(item.get("title").and_then(Value::as_str))
                             .unwrap_or_else(|| "Untitled".to_string());
                         let snippet = item
@@ -272,6 +293,24 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{addr}/search"), captured)
+    }
+
+    #[test]
+    fn normalizes_and_filters_result_urls() {
+        assert_eq!(
+            normalize_result_url(" https://docs.rs/tokio ").as_deref(),
+            Some("https://docs.rs/tokio")
+        );
+        assert_eq!(
+            normalize_result_url("http://example.com/article").as_deref(),
+            Some("http://example.com/article")
+        );
+        assert_eq!(
+            normalize_result_url("www.example.com/article").as_deref(),
+            Some("https://www.example.com/article")
+        );
+        assert_eq!(normalize_result_url("javascript:alert(1)"), None);
+        assert_eq!(normalize_result_url("not a url"), None);
     }
 
     #[tokio::test]

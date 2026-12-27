@@ -2,7 +2,7 @@ use crate::auth::{require_notebook_owner, AppJson, AppPath, AuthUser, ClientMeta
 use crate::db::{record_id_to_uuid, rid, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    is_valid_https_url, DbSource, DbSourceSummary, JobStartedResponse, SourceCreationDTO,
+    is_valid_http_url, DbSource, DbSourceSummary, JobStartedResponse, SourceCreationDTO,
     SourceResponseDTO, SourceRow, SourceStatus, SourceSummaryRow, SourceTextCreationDTO,
     SourceType, SourceUpdateDTO, SourceWithContentDTO, SummaryResponse,
 };
@@ -26,6 +26,11 @@ static YOUTUBE_URL: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+
+pub(crate) fn is_supported_source_url(link: &str) -> bool {
+    let trimmed = link.trim();
+    is_valid_http_url(trimmed) && !YOUTUBE_URL.is_match(trimmed)
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -138,11 +143,12 @@ async fn create_source_url(
 ) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
     require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
 
-    if dto.link.trim().is_empty() || !is_valid_https_url(&dto.link) {
-        return Err(AppError::validation(&[("link", "must be a valid HTTPS URL")]));
+    let link = dto.link.trim().to_string();
+    if link.is_empty() || !is_valid_http_url(&link) {
+        return Err(AppError::validation(&[("link", "must be a valid web URL")]));
     }
 
-    if YOUTUBE_URL.is_match(dto.link.trim()) {
+    if YOUTUBE_URL.is_match(&link) {
         return Err(AppError::validation(&[(
             "link",
             "YouTube URLs are not supported",
@@ -176,9 +182,9 @@ async fn create_source_url(
         .bind(("id", rid("sources", id)))
         .bind(("notebook", rid("notebooks", notebook_id)))
         .bind(("source_group", group_id.map(|g| rid("source_groups", g))))
-        .bind(("title", dto.link.clone()))
+        .bind(("title", link.clone()))
         .bind(("source_type", Some(source_type.as_db_str().to_string())))
-        .bind(("link", Some(dto.link.clone())))
+        .bind(("link", Some(link.clone())))
         .bind(("now", now))
         .await?
         .check()?;
@@ -204,13 +210,13 @@ async fn create_source_url(
         notebook_id,
         source_group_id: group_id,
         icon: None,
-        title: dto.link.clone(),
+        title: link.clone(),
         content: String::new(),
         is_converted_by_ai: false,
         summary: None,
         status: SourceStatus::Pending.as_db_str().to_string(),
         r#type: Some(source_type.as_db_str().to_string()),
-        link: Some(dto.link),
+        link: Some(link),
         created_at: Some(now),
         updated_at: Some(now),
     };

@@ -316,6 +316,7 @@ async fn chat_sync(
     let scoped_sources = resolve_scoped_sources(&state.db, notebook_id, &selected_ids).await?;
     let trace_recorder = AgentTraceRecorder::new(None, None);
     let memory_enabled = state.learning_memory.is_enabled(notebook_id).await;
+    let web_search_enabled = req.web_search_enabled.unwrap_or(true);
     let toolset = NotebookAgentToolset::new(
         notebook_id,
         mode,
@@ -328,7 +329,11 @@ async fn chat_sync(
         state.notebook_context.clone(),
         state.learning_memory.clone(),
         state.extractor.clone(),
-        state.web_search.clone(),
+        if web_search_enabled {
+            state.web_search.clone()
+        } else {
+            None
+        },
         state.config.web_search_max_results,
         trace_recorder.clone(),
     );
@@ -508,6 +513,7 @@ async fn chat_stream(
             response_detail: req.response_detail,
             custom_instructions: req.custom_instructions,
             reasoning_effort: req.reasoning_effort.unwrap_or_default(),
+            web_search_enabled: req.web_search_enabled.unwrap_or(true),
         },
     )
     .await
@@ -556,6 +562,7 @@ async fn edit_message_stream(
             response_detail: req.response_detail,
             custom_instructions: req.custom_instructions,
             reasoning_effort: req.reasoning_effort.unwrap_or_default(),
+            web_search_enabled: req.web_search_enabled.unwrap_or(true),
         },
     )
     .await
@@ -618,6 +625,10 @@ async fn regenerate_message_stream(
         .as_ref()
         .and_then(|r| r.reasoning_effort)
         .unwrap_or_default();
+    let web_search_enabled = req
+        .as_ref()
+        .and_then(|r| r.web_search_enabled)
+        .unwrap_or(true);
 
     execute_stream_chat(
         state,
@@ -635,6 +646,7 @@ async fn regenerate_message_stream(
             response_detail,
             custom_instructions,
             reasoning_effort,
+            web_search_enabled,
         },
     )
     .await
@@ -654,6 +666,7 @@ struct StreamChatParams {
     response_detail: Option<String>,
     custom_instructions: Option<String>,
     reasoning_effort: ReasoningEffort,
+    web_search_enabled: bool,
 }
 
 async fn execute_stream_chat(
@@ -722,7 +735,11 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
         state.notebook_context.clone(),
         state.learning_memory.clone(),
         state.extractor.clone(),
-        state.web_search.clone(),
+        if params.web_search_enabled {
+            state.web_search.clone()
+        } else {
+            None
+        },
         state.config.web_search_max_results,
         trace_recorder.clone(),
     );

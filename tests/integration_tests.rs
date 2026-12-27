@@ -20,6 +20,7 @@ use escruta_core::services::extractor::ContentExtractor;
 use escruta_core::services::queue::{JobQueue, QueueJobKind, QueueJobMessage};
 use escruta_core::services::realtime::{LocalWsRealtimeHub, RealtimePublisher};
 use escruta_core::services::storage::{MemoryBlobStorage, INTERNAL_SECRET_HEADER};
+use escruta_core::services::web_search::{WebSearchResult, WebSearchService};
 use escruta_core::state::AppState;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
@@ -83,6 +84,46 @@ impl ContentExtractor for MockContentExtractor {
                 title: Some("Extracted Web Title".to_string()),
                 content: Some(format!("Extracted markdown content from {url}.")),
             }))
+    }
+}
+
+#[derive(Default)]
+struct MockWebSearchService {
+    calls: Mutex<Vec<(String, usize, Option<String>)>>,
+    fail: Mutex<bool>,
+}
+
+#[async_trait]
+impl WebSearchService for MockWebSearchService {
+    fn provider_name(&self) -> &'static str {
+        "mock-search"
+    }
+
+    async fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        purpose: Option<&str>,
+    ) -> AppResult<Vec<WebSearchResult>> {
+        self.calls.lock().push((
+            query.to_string(),
+            limit,
+            purpose.map(ToString::to_string),
+        ));
+        if *self.fail.lock() {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "provider temporarily unavailable"
+            )));
+        }
+        Ok((0..limit)
+            .map(|index| WebSearchResult {
+                title: format!("Result {} for {query}", index + 1),
+                url: format!("https://example.com/{index}"),
+                snippet: format!("Snippet {}", index + 1),
+                site_name: Some("example.com".to_string()),
+                published_date: (index == 0).then(|| "2026-01-01".to_string()),
+            })
+            .collect())
     }
 }
 
@@ -3046,6 +3087,178 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
     assert!(rem_msgs.is_empty(), "messages must cascade-delete via conversation delete event");
     assert!(rem_concepts.is_empty(), "concepts must cascade-delete with notebook");
     assert!(rem_edges.is_empty(), "tracks_concept edges must cascade-delete");
+}
+
+#[tokio::test]
+async fn web_search_endpoint_and_agent_toggle_work() {
+    let mut env = setup_test_env().await;
+    let search = Arc::new(MockWebSearchService::default());
+    env.state.web_search = Some(search.clone());
+    env.app = build_router(env.state.clone());
+
+    // Authentication is required.
+    let (status, _) = send_json(&env.app, Method::GET, "/web-search?query=rust", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (_, token) = register_user(&env, "Web Search Tester").await;
+
+    // Empty queries are rejected before calling the provider.
+    let (status, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/web-search?query=%20%20",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(search.calls.lock().is_empty());
+
+    // Returns provider results in camelCase DTO shape and clamps to configured maximum.
+    let (status, body) = send_json(
+        &env.app,
+        Method::GET,
+        "/web-search?query=rust%20async&limit=2",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_str(&body).unwrap();
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["title"], "Result 1 for rust async");
+    assert_eq!(results[0]["url"], "https://example.com/0");
+    assert_eq!(results[0]["siteName"], "example.com");
+    assert_eq!(results[0]["publishedDate"], "2026-01-01");
+    {
+        let calls = search.calls.lock();
+        assert_eq!(calls[0].0, "rust async");
+        assert_eq!(calls[0].1, 2);
+        assert_eq!(calls[0].2, None);
+    }
+
+    let (status, body) = send_json(
+        &env.app,
+        Method::GET,
+        "/web-search?query=quantum&limit=99",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+
+    // Create a notebook to verify the per-request agent web search toggle.
+    let (status, body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "title": "Web Search Notebook" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let nb_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    env.ai.clear();
+    env.ai.push_stream(vec![
+        AiStreamChunk::Content("No web tools".to_string()),
+        AiStreamChunk::Done,
+    ]);
+    let (status, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/chat/stream"),
+        Some(&token),
+        Some(json!({ "userInput": "Hello", "webSearchEnabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prompts = env.ai.take_prompts();
+    assert_eq!(prompts.len(), 1);
+    let tool_names: Vec<&str> = prompts[0]
+        .tools
+        .iter()
+        .map(|tool| tool.function.name.as_str())
+        .collect();
+    assert!(!tool_names.contains(&"webSearch"));
+    assert!(!tool_names.contains(&"fetchUrl"));
+
+    env.ai.clear();
+    env.ai.push_stream(vec![
+        AiStreamChunk::Content("With web tools".to_string()),
+        AiStreamChunk::Done,
+    ]);
+    let (status, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/chat/stream"),
+        Some(&token),
+        Some(json!({ "userInput": "Latest news" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prompts = env.ai.take_prompts();
+    assert_eq!(prompts.len(), 1);
+    let tool_names: Vec<&str> = prompts[0]
+        .tools
+        .iter()
+        .map(|tool| tool.function.name.as_str())
+        .collect();
+    assert!(tool_names.contains(&"webSearch"));
+    assert!(tool_names.contains(&"fetchUrl"));
+
+    // Plain HTTP search-result URLs are accepted and trimmed when added as sources.
+    let (status, body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources"),
+        Some(&token),
+        Some(json!({ "link": "  http://example.com/http-source  " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["link"],
+        "http://example.com/http-source"
+    );
+
+    // Provider failures surface as 502 with the provider detail.
+    *search.fail.lock() = true;
+    let (status, body) = send_json(
+        &env.app,
+        Method::GET,
+        "/web-search?query=rust",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("Web search failed"));
+
+    // Unconfigured deployments return 503.
+    env.state.web_search = None;
+    env.app = build_router(env.state.clone());
+    let (status, body) = send_json(
+        &env.app,
+        Method::GET,
+        "/web-search?query=rust",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("not configured"));
 }
 
 async fn send_internal_job(

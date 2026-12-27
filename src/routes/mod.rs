@@ -15,6 +15,7 @@ pub mod source_groups;
 pub mod sources;
 pub mod tools;
 pub mod users;
+pub mod web_search;
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -41,6 +42,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(conversations::router())
         .merge(chat::router())
         .merge(tools::router())
+        .merge(web_search::router())
         .merge(learning_memory::router())
         .merge(notifications::router())
         .fallback(|| async { AppError::NotFound(None) })
