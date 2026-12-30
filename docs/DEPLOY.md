@@ -20,7 +20,7 @@ pnpm exec cf queues create --queue-name escruta-jobs-dlq
 
 Ensure your sender domain is onboarded in **Cloudflare Email Service** (`ESCRUTA_MAIL_FROM`). The `EMAIL` binding is declared in `cloudflare.config.ts`; Queue producer/consumer (`JOBS_QUEUE`) and the `USER_REALTIME_HUB` Durable Object export are also declared there. `wrangler.config.ts` only defines the `worker-build --release` custom build command used by the Wrangler delegate.
 
-> This Worker configures a 5-minute CPU limit (`limits.cpuMs = 300000` in `cloudflare.config.ts`) and consumes Cloudflare Queues, so deploy on the **Workers Paid** plan.
+> The Worker can deploy on either **Workers Free** or **Workers Paid**. It does not override `limits.cpuMs`, so each invocation uses its plan's CPU limit: 10 ms per invocation on Free, 30 s by default on Paid. On Free also note the plan limits: 100,000 requests/day, 10,000 Queue operations/day, 24-hour queue retention, and Cloudflare Email Service sending only to verified destination addresses (OTP emails to arbitrary recipients require Paid). On Paid, raise CPU to up to 5 minutes by adding `limits: { cpuMs: 300000 }` in `cloudflare.config.ts` if heavy jobs need it.
 
 ## 3. Configure production secrets
 

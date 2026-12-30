@@ -10,9 +10,9 @@ export default defineConfig({
     observability: {
       enabled: true,
     },
-    limits: {
-      cpuMs: 300000,
-    },
+    // No limits.cpuMs override: Workers Free enforces 10 ms CPU per invocation.
+    // On Workers Paid, set limits: { cpuMs: 300000 } if jobs need more than the
+    // default 30 s CPU.
     triggers: [
       triggers.queue({
         name: "escruta-jobs",
