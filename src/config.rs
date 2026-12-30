@@ -1,7 +1,5 @@
 use url::Url;
 
-pub const DEFAULT_DEV_INTERNAL_SECRET: &str = "escruta-dev-internal-secret";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingIndexType {
     Hnsw,
@@ -25,7 +23,6 @@ pub struct AppConfig {
     pub db_user: String,
     pub db_password: String,
     pub db_token: String,
-    pub internal_secret: String,
     pub ai_base_url: String,
     pub ai_api_key: String,
     pub ai_model: String,
@@ -64,13 +61,6 @@ impl AppConfig {
                 .unwrap_or(default)
         };
 
-        let internal_secret = env_string("ESCRUTA_INTERNAL_SECRET", "").trim().to_string();
-        let resolved_secret = if internal_secret.is_empty() {
-            DEFAULT_DEV_INTERNAL_SECRET.to_string()
-        } else {
-            internal_secret
-        };
-
         let ai_base_url = env_string("ESCRUTA_AI_BASE_URL", "");
         let ai_api_key = env_string("ESCRUTA_AI_API_KEY", "");
         let embedding_base_url_raw = env_string("ESCRUTA_EMBEDDING_BASE_URL", "")
@@ -97,7 +87,6 @@ impl AppConfig {
             db_user: env_string("ESCRUTA_DB_USER", "root"),
             db_password: env_string("ESCRUTA_DB_PASSWORD", "root"),
             db_token: env_string("ESCRUTA_DB_TOKEN", ""),
-            internal_secret: resolved_secret,
             ai_base_url,
             ai_api_key,
             ai_model: env_string("ESCRUTA_AI_MODEL", ""),

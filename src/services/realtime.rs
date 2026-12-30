@@ -5,15 +5,11 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
 use surrealdb::types::{RecordId, SurrealValue};
 use uuid::Uuid;
-
-type HmacSha256 = Hmac<Sha256>;
 
 const WS_TICKET_TTL_SECONDS: u64 = 60;
 
@@ -194,30 +190,5 @@ impl RealtimeService {
             return None;
         }
         record_id_to_uuid(&row.user).ok()
-    }
-}
-
-pub fn constant_time_secret_eq(expected: &str, provided: &str) -> bool {
-    let key = b"escruta-internal-secret-compare";
-    let mut expected_mac =
-        HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
-    expected_mac.update(expected.as_bytes());
-    let expected_tag = expected_mac.finalize().into_bytes();
-
-    let mut provided_mac =
-        HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
-    provided_mac.update(provided.as_bytes());
-    provided_mac.verify_slice(&expected_tag).is_ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constant_time_secret_compare_works() {
-        assert!(constant_time_secret_eq("abc123", "abc123"));
-        assert!(!constant_time_secret_eq("abc123", "abc124"));
-        assert!(!constant_time_secret_eq("abc123", "abc12"));
     }
 }

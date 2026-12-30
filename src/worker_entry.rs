@@ -251,10 +251,6 @@ pub async fn fetch_handler(
     _ctx: Context,
 ) -> worker::Result<axum::http::Response<Body>> {
     let path = req.uri().path().to_string();
-    if path == "/internal" || path.starts_with("/internal/") {
-        return Ok(AppError::NotFound(None).into_response());
-    }
-
     if path == "/api/notifications/ws" && req.method() == Method::GET {
         return handle_websocket_upgrade(req, env).await;
     }

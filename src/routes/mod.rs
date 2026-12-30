@@ -4,7 +4,6 @@ pub mod chat;
 pub mod conversations;
 pub mod folders;
 pub mod index;
-pub mod internal;
 pub mod learning_memory;
 pub mod note_groups;
 pub mod notebooks;
@@ -28,7 +27,6 @@ pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .merge(index::router())
         .merge(actuator::public_router())
-        .merge(internal::router())
         .merge(auth::router())
         .merge(users::router())
         .merge(sessions::router())

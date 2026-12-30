@@ -10,7 +10,7 @@
   │                                  ├── Queue Consumer (escruta-jobs → DLQ)
   │                                  │     └── Runs Rust source/tool jobs in-Worker
   │                                  └── SurrealDB Earth (HTTP transport, fetch-based)
-  └── WSS /api/notifications/ws ──► Edge HMAC ticket check ──► UserRealtimeHub DO
+  └── WSS /api/notifications/ws ──► SurrealDB ticket check ──► UserRealtimeHub DO
                                                                (Rust, WebSocket Hibernation)
 ```
 
@@ -19,11 +19,11 @@ The principles below are enforced across `core/`.
 ## Key serverless principles
 
 - **Direct Rust Worker (`workers-rs` + `cloudflare.config.ts`)**: The backend is a single Rust crate compiled to `wasm32-unknown-unknown` with `worker-build` and deployed directly as a Cloudflare Worker. `cloudflare.config.ts` declares bindings, triggers, and Durable Object exports; `wrangler.config.ts` only defines the `worker-build --release` tooling build command used by the `cf` CLI's Wrangler delegate.
-- **Axum router on the Worker `http` feature**: HTTP handlers stay in Axum (`src/routes/`, `src/auth/`) and are served via `worker::HttpRequest` / `tower::ServiceExt::oneshot`. Worker-only concerns (edge checks, `/internal/*` blocking, WebSocket ticket verification, Durable Object routing) live in `src/worker_entry.rs`.
-- **Zero detached background tasks**: All job scheduling uses Cloudflare Queues (`JOBS_QUEUE`) with automatic retries and a dead-letter queue (`escruta-jobs-dlq`). The Rust `#[event(queue)]` handler executes jobs directly inside the Worker. `/internal/jobs/*` routes remain only as authenticated, edge-blocked execution endpoints for direct/testing use.
+- **Axum router on the Worker `http` feature**: HTTP handlers stay in Axum (`src/routes/`, `src/auth/`) and are served via `worker::HttpRequest` / `tower::ServiceExt::oneshot`. Worker-only concerns (WebSocket ticket verification, Durable Object routing) live in `src/worker_entry.rs`.
+- **Zero detached background tasks**: All job scheduling uses Cloudflare Queues (`JOBS_QUEUE`) with automatic retries and a dead-letter queue (`escruta-jobs-dlq`). The Rust `#[event(queue)]` handler executes jobs directly inside the Worker.
 - **URL and text sources only**: URL sources are converted to Markdown through TinyFish TinyFetch; text sources are indexed directly. The queue consumer concurrency is capped in `cloudflare.config.ts` within the 128 MB isolate memory limit.
 - **Agent web research**: Optional `webSearch` and `fetchUrl` tools delegate to TinyFish (TinySearch/TinyFetch), configured independently from notebook retrieval and cited inline by URL.
-- **Scale-to-zero real-time**: Notifications use per-user Durable Objects (`UserRealtimeHub`, implemented in Rust) with the **WebSocket Hibernation API** (zero duration charges while idle, zero persistent SurrealDB `LIVE SELECT` sockets). The Worker verifies the short-lived HMAC ticket at the edge and forwards the upgrade to the user's Durable Object.
+- **Scale-to-zero real-time**: Notifications use per-user Durable Objects (`UserRealtimeHub`, implemented in Rust) with the **WebSocket Hibernation API** (zero duration charges while idle, zero persistent SurrealDB `LIVE SELECT` sockets). The Worker verifies the short-lived opaque single-use ticket against SurrealDB (`ws_tickets`) and forwards the upgrade to the user's Durable Object.
 - **Stateless Worker & DB**: No in-memory session/context caches and stateless **SurrealDB Earth** queries over the `surrealdb` Rust SDK's HTTP transport (`protocol-http`, backed by the Workers `fetch()` API).
 - **Transactional email**: Verification OTPs are sent through **Cloudflare Email Service** (`EMAIL` `send_email` binding).
 - **Workers-only runtime**: The service targets Cloudflare Workers (`wasm32-unknown-unknown`) exclusively. Timers/tasks/clock use `worker::Delay`, `spawn_local`, and `web-time`; reqwest-backed async service boundaries wrap JS-API futures with `worker::send::SendFuture` (Workers is single-threaded).

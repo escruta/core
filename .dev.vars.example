@@ -3,7 +3,6 @@
 # In production, set secrets using
 # `pnpm exec cf workers secrets update <NAME> --worker escruta-core --type secret_text`.
 
-ESCRUTA_INTERNAL_SECRET=replace-with-a-random-32-byte-secret
 ESCRUTA_DB_URL=https://<instance-id>.surrealdb.earth
 ESCRUTA_DB_NAMESPACE=main
 ESCRUTA_DB_DATABASE=main

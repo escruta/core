@@ -27,8 +27,6 @@ use crate::db::{Db, rid};
 use surrealdb::types::RecordId;
 use uuid::Uuid;
 
-pub const INTERNAL_SECRET_HEADER: &str = "x-escruta-internal-secret";
-
 pub async fn touch_notebook_last_activity(
     db: &Db,
     notebook_id: Uuid,

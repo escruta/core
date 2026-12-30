@@ -27,7 +27,6 @@ Ensure your sender domain is onboarded in **Cloudflare Email Service** (`ESCRUTA
 The `cf workers secrets update` command prompts for the secret value:
 
 ```bash
-pnpm exec cf workers secrets update ESCRUTA_INTERNAL_SECRET --worker escruta-core --type secret_text
 pnpm exec cf workers secrets update ESCRUTA_DB_URL --worker escruta-core --type secret_text
 pnpm exec cf workers secrets update ESCRUTA_DB_USER --worker escruta-core --type secret_text
 pnpm exec cf workers secrets update ESCRUTA_DB_PASSWORD --worker escruta-core --type secret_text

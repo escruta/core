@@ -45,7 +45,6 @@ cp .dev.vars.example .dev.vars
 
 | Variable                  | Purpose                                                                           |
 | ------------------------- | --------------------------------------------------------------------------------- |
-| `ESCRUTA_INTERNAL_SECRET` | Shared secret authenticating edge-blocked `/internal/jobs/*` routes (optional) |
 | `ESCRUTA_DB_URL`          | SurrealDB Earth or local SurrealDB URL (`https://`, `http://`, `wss://`, `ws://`) |
 | `ESCRUTA_AI_BASE_URL`     | OpenAI-compatible AI provider base URL                                            |
 | `ESCRUTA_AI_API_KEY`      | AI provider API key                                                               |
@@ -65,7 +64,7 @@ Everything else is optional or has a default. Embeddings reuse `ESCRUTA_AI_BASE_
 Production secrets are managed with `cf`:
 
 ```bash
-cf workers secrets update ESCRUTA_INTERNAL_SECRET --worker escruta-core --type secret_text
+cf workers secrets update ESCRUTA_DB_URL --worker escruta-core --type secret_text
 ```
 
 See [Configuration](docs/CONFIG.md) for the full environment variable reference and [Deployment](docs/DEPLOY.md) for provisioning and production secret setup.

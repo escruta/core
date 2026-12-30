@@ -17,9 +17,8 @@ use escruta_core::services::ai::{
 use escruta_core::services::email::EmailSender;
 use escruta_core::services::embedding::{EmbeddingProvider, NoopEmbeddingProvider};
 use escruta_core::services::extractor::ContentExtractor;
-use escruta_core::services::queue::{JobQueue, QueueJobKind, QueueJobMessage};
+use escruta_core::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
 use escruta_core::services::realtime::RealtimePublisher;
-use escruta_core::services::INTERNAL_SECRET_HEADER;
 use escruta_core::services::web_search::{WebSearchResult, WebSearchService};
 use escruta_core::state::AppState;
 use http_body_util::BodyExt;
@@ -428,7 +427,6 @@ async fn setup_test_env_inner(
     config.db_password =
         std::env::var("ESCRUTA_TEST_DB_PASSWORD").unwrap_or_else(|_| "root".to_string());
     config.db_token = std::env::var("ESCRUTA_TEST_DB_TOKEN").unwrap_or_default();
-    config.internal_secret = "test-internal-secret".to_string();
     config.rate_limit_enabled = rate_limit_enabled;
     config.graph_rag_enabled = graph_rag_enabled;
 
@@ -473,24 +471,25 @@ async fn setup_test_env_inner(
     let app = build_router(state.clone());
 
     if let Some(mut rx) = maybe_rx {
-        let worker_app = app.clone();
-        let secret = config.internal_secret.clone();
+        let worker_state = state.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                let app_clone = worker_app.clone();
-                let secret_clone = secret.clone();
+                let state_clone = worker_state.clone();
                 tokio::spawn(async move {
-                    let uri = match msg.kind {
-                        QueueJobKind::Source => format!("/internal/jobs/source/{}", msg.job_id),
-                        QueueJobKind::Tool => format!("/internal/jobs/tool/{}", msg.job_id),
-                    };
-                    let req = Request::builder()
-                        .method(Method::POST)
-                        .uri(uri)
-                        .header(INTERNAL_SECRET_HEADER, secret_clone)
-                        .body(Body::empty())
-                        .unwrap();
-                    let _ = app_clone.oneshot(req).await;
+                    match msg.kind {
+                        QueueJobKind::Source => {
+                            let _ = state_clone
+                                .source_jobs
+                                .process_job(msg.job_id, 1, true)
+                                .await;
+                        }
+                        QueueJobKind::Tool => {
+                            let _ = state_clone
+                                .tools_generation
+                                .process_job(msg.job_id, 1, true)
+                                .await;
+                        }
+                    }
                 });
             }
         });
@@ -2166,37 +2165,23 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         "PENDING"
     );
 
-    let unauth_req = Request::builder()
+    let removed_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{extract_job_id}"))
         .body(Body::empty())
         .unwrap();
     assert_eq!(
-        env.app.clone().oneshot(unauth_req).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
+        env.app.clone().oneshot(removed_req).await.unwrap().status(),
+        StatusCode::NOT_FOUND
     );
 
-    let wrong_secret_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{extract_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, "wrong-secret")
-        .body(Body::empty())
-        .unwrap();
     assert_eq!(
-        env.app.clone().oneshot(wrong_secret_req).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
+        env.state
+            .source_jobs
+            .process_job(extract_job_id, 1, false)
+            .await,
+        JobExecutionOutcome::Ack
     );
-
-    let valid_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{extract_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "1")
-        .header("x-escruta-job-max-attempts", "3")
-        .body(Body::empty())
-        .unwrap();
-    let worker_resp = env.app.clone().oneshot(valid_req).await.unwrap();
-    assert_eq!(worker_resp.status(), StatusCode::OK);
     let (_, ready_body) = send_json(
         &env.app,
         Method::GET,
@@ -2228,20 +2213,16 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
     assert_eq!(tool_msgs.len(), 1);
     assert_eq!(tool_msgs[0].kind, QueueJobKind::Tool);
 
+    let tool_job_uuid = Uuid::parse_str(&tool_job_id).unwrap();
     env.ai.clear();
     env.ai.push_error(AppError::AiRetryable);
-    let retry_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/tool/{tool_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "1")
-        .header("x-escruta-job-max-attempts", "3")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        env.app.clone().oneshot(retry_req).await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    assert!(matches!(
+        env.state
+            .tools_generation
+            .process_job(tool_job_uuid, 1, false)
+            .await,
+        JobExecutionOutcome::Retry(_)
+    ));
 
     let (_, job_after_retry) = send_json(
         &env.app,
@@ -2257,17 +2238,12 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
     );
 
     env.ai.push_error(AppError::AiRetryable);
-    let final_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/tool/{tool_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "3")
-        .header("x-escruta-job-max-attempts", "3")
-        .body(Body::empty())
-        .unwrap();
     assert_eq!(
-        env.app.clone().oneshot(final_req).await.unwrap().status(),
-        StatusCode::OK
+        env.state
+            .tools_generation
+            .process_job(tool_job_uuid, 3, true)
+            .await,
+        JobExecutionOutcome::Ack
     );
 
     let (_, job_after_final) = send_json(
@@ -2310,35 +2286,20 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         .check()
         .unwrap();
 
-    let dup_attempt1 = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{large_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "1")
-        .header("x-escruta-job-max-attempts", "4")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        env.app.clone().oneshot(dup_attempt1).await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    assert!(matches!(
+        env.state
+            .source_jobs
+            .process_job(large_job_id, 1, false)
+            .await,
+        JobExecutionOutcome::Retry(_)
+    ));
 
-    let reclaim_attempt2 = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{large_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "2")
-        .header("x-escruta-job-max-attempts", "4")
-        .body(Body::empty())
-        .unwrap();
     assert_eq!(
-        env.app
-            .clone()
-            .oneshot(reclaim_attempt2)
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
+        env.state
+            .source_jobs
+            .process_job(large_job_id, 2, false)
+            .await,
+        JobExecutionOutcome::Ack
     );
 
     let get_large_req = Request::builder()
@@ -2379,17 +2340,10 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
     assert_eq!(fail_msgs.len(), 1);
     let fail_job_id = fail_msgs[0].job_id;
 
-    let fail_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{fail_job_id}/fail"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"reason":"Worker timed out"}"#))
-        .unwrap();
-    assert_eq!(
-        env.app.clone().oneshot(fail_req).await.unwrap().status(),
-        StatusCode::OK
-    );
+    env.state
+        .source_jobs
+        .fail_job(fail_job_id, "Worker timed out")
+        .await;
     let (_, failed_src_body) = send_json(
         &env.app,
         Method::GET,
@@ -2483,17 +2437,9 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
     assert_eq!(extract_jobs.len(), 3);
     for msg in extract_jobs {
         assert_eq!(msg.kind, QueueJobKind::Source);
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/internal/jobs/source/{}", msg.job_id))
-            .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-            .header("x-escruta-job-attempt", "1")
-            .header("x-escruta-job-max-attempts", "3")
-            .body(Body::empty())
-            .unwrap();
         assert_eq!(
-            env.app.clone().oneshot(req).await.unwrap().status(),
-            StatusCode::OK
+            env.state.source_jobs.process_job(msg.job_id, 1, false).await,
+            JobExecutionOutcome::Ack
         );
     }
 
@@ -2512,17 +2458,9 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         "EXTRACT should enqueue one background EMBED_SOURCE job per source"
     );
     for msg in embed_jobs {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/internal/jobs/source/{}", msg.job_id))
-            .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-            .header("x-escruta-job-attempt", "1")
-            .header("x-escruta-job-max-attempts", "3")
-            .body(Body::empty())
-            .unwrap();
         assert_eq!(
-            env.app.clone().oneshot(req).await.unwrap().status(),
-            StatusCode::OK
+            env.state.source_jobs.process_job(msg.job_id, 1, false).await,
+            JobExecutionOutcome::Ack
         );
     }
 
@@ -2586,30 +2524,20 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         .check()
         .unwrap();
 
-    let retry_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{embed_fail_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "1")
-        .header("x-escruta-job-max-attempts", "2")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        env.app.clone().oneshot(retry_req).await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    assert!(matches!(
+        env.state
+            .source_jobs
+            .process_job(embed_fail_job_id, 1, false)
+            .await,
+        JobExecutionOutcome::Retry(_)
+    ));
 
-    let final_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/source/{embed_fail_job_id}"))
-        .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
-        .header("x-escruta-job-attempt", "2")
-        .header("x-escruta-job-max-attempts", "2")
-        .body(Body::empty())
-        .unwrap();
     assert_eq!(
-        env.app.clone().oneshot(final_req).await.unwrap().status(),
-        StatusCode::OK
+        env.state
+            .source_jobs
+            .process_job(embed_fail_job_id, 2, true)
+            .await,
+        JobExecutionOutcome::Ack
     );
 
     let (_, s1_after) = send_json(
@@ -3071,26 +2999,14 @@ async fn web_search_endpoint_and_agent_toggle_work() {
     assert!(body.contains("not configured"));
 }
 
-async fn send_internal_job(
-    app: &Router,
-    secret: &str,
-    kind: &str,
-    job_id: Uuid,
-    attempt: u32,
-    max_attempts: u32,
-) -> (StatusCode, String) {
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/internal/jobs/{kind}/{job_id}"))
-        .header(INTERNAL_SECRET_HEADER, secret)
-        .header("x-escruta-job-attempt", attempt.to_string())
-        .header("x-escruta-job-max-attempts", max_attempts.to_string())
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&bytes).to_string())
+async fn run_source_job(state: &AppState, job_id: Uuid, attempt: u32, max_attempts: u32) {
+    assert_eq!(
+        state
+            .source_jobs
+            .process_job(job_id, attempt, attempt >= max_attempts)
+            .await,
+        JobExecutionOutcome::Ack
+    );
 }
 
 #[tokio::test]
@@ -3156,16 +3072,7 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
     let extract_msgs = env.queue.take_messages();
     assert_eq!(extract_msgs.len(), 2);
     for msg in extract_msgs {
-        let (st, _) = send_internal_job(
-            &env.app,
-            &env.state.config.internal_secret,
-            "source",
-            msg.job_id,
-            1,
-            4,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        run_source_job(&env.state, msg.job_id, 1, 4).await;
     }
 
     env.ai.clear();
@@ -3255,16 +3162,7 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         "Each EXTRACT should enqueue both EMBED_SOURCE and INDEX_GRAPH"
     );
     for msg in bg_msgs {
-        let (st, _) = send_internal_job(
-            &env.app,
-            &env.state.config.internal_secret,
-            "source",
-            msg.job_id,
-            1,
-            4,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        run_source_job(&env.state, msg.job_id, 1, 4).await;
     }
 
     let mut verify_res = env
@@ -3433,31 +3331,13 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
 
     let s3_extract = env.queue.take_messages();
     assert_eq!(s3_extract.len(), 1);
-    let (st, _) = send_internal_job(
-        &env.app,
-        &env.state.config.internal_secret,
-        "source",
-        s3_extract[0].job_id,
-        1,
-        2,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    run_source_job(&env.state, s3_extract[0].job_id, 1, 2).await;
 
     env.ai.clear();
     env.ai.push_error(AppError::AiFatal(StatusCode::BAD_REQUEST));
     let s3_bg = env.queue.take_messages();
     for msg in s3_bg {
-        let (st, _) = send_internal_job(
-            &env.app,
-            &env.state.config.internal_secret,
-            "source",
-            msg.job_id,
-            2,
-            2,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        run_source_job(&env.state, msg.job_id, 2, 2).await;
     }
 
     let (st, s3_get) = send_json(
@@ -3520,28 +3400,10 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
     .unwrap();
 
     for msg in env.queue.take_messages() {
-        let (st, _) = send_internal_job(
-            &env.app,
-            &env.state.config.internal_secret,
-            "source",
-            msg.job_id,
-            1,
-            2,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        run_source_job(&env.state, msg.job_id, 1, 2).await;
     }
     for msg in env.queue.take_messages() {
-        let (st, _) = send_internal_job(
-            &env.app,
-            &env.state.config.internal_secret,
-            "source",
-            msg.job_id,
-            1,
-            2,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        run_source_job(&env.state, msg.job_id, 1, 2).await;
     }
 
     let ent_id = escruta_core::db::rid("kg_entities", Uuid::now_v7());
