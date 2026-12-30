@@ -2,7 +2,7 @@
 
 Serverless core backend engine for the Escruta research assistant platform, running **directly on Cloudflare Workers as Rust/WASM** with [`workers-rs`](https://developers.cloudflare.com/workers/languages/rust/) (`worker` v0.9.0) and configured with the **Cloudflare CLI** (`cf` + `cloudflare.config.ts`). No Cloudflare Containers and no Docker image are used.
 
-Bindings: **Cloudflare Queues + R2 + Durable Objects + Cloudflare Email Service + SurrealDB Earth**.
+Bindings: **Cloudflare Queues + Durable Objects + Cloudflare Email Service + SurrealDB Earth**.
 
 ## Architecture
 
@@ -10,7 +10,6 @@ Bindings: **Cloudflare Queues + R2 + Durable Objects + Cloudflare Email Service 
 @app/ (Tauri / Web)
   ├── HTTPS + Chat SSE Stream ──► Cloudflare Worker (Rust + workers-rs, src/worker_entry.rs)
   │                                  ├── Axum router (src/routes/, worker `http` feature)
-  │                                  │     ├── R2 (UPLOADS)            ← uploaded files
   │                                  │     ├── Queues (JOBS_QUEUE)     ← async job dispatch
   │                                  │     ├── Email Service (EMAIL)   ← OTP emails
   │                                  │     └── Durable Objects         ← realtime events
@@ -36,7 +35,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the serverless principles e
 - Docker (optional, only for running a local SurrealDB 4 via `docker compose up -d`)
 - A **SurrealDB Earth** instance (recommended) or local SurrealDB 4
 - An OpenAI-compatible AI API
-- **TinyFish** API key (`ESCRUTA_TINYFISH_API_KEY`, URL extraction + web search; uploaded files are parsed locally in Rust)
+- **TinyFish** API key (`ESCRUTA_TINYFISH_API_KEY`, URL extraction + web search)
 
 ### Run locally
 

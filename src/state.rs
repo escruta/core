@@ -16,7 +16,6 @@ use crate::services::rate_limit::RateLimitService;
 use crate::services::realtime::{RealtimePublisher, RealtimeService};
 use crate::services::retrieval::RetrievalService;
 use crate::services::source_jobs::SourceJobService;
-use crate::services::storage::BlobStorage;
 use crate::services::token::TokenService;
 use crate::services::tools_generation::ToolsGenerationService;
 use crate::services::web_search::{WebSearchService, build_web_search_service};
@@ -26,7 +25,6 @@ use std::sync::Arc;
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Db,
-    pub blob_storage: Arc<dyn BlobStorage>,
     pub job_queue: Arc<dyn JobQueue>,
     pub ai: Arc<dyn AiProvider>,
     pub embedding: Arc<dyn EmbeddingProvider>,
@@ -53,7 +51,6 @@ impl AppState {
     pub fn build(
         config: AppConfig,
         db: Db,
-        blob_storage: Arc<dyn BlobStorage>,
         job_queue: Arc<dyn JobQueue>,
         realtime_publisher: Arc<dyn RealtimePublisher>,
         ai: Arc<dyn AiProvider>,
@@ -80,7 +77,6 @@ impl AppState {
         let chat_messages = ChatMessageService::new(db.clone());
         let source_jobs = SourceJobService::new(
             db.clone(),
-            blob_storage.clone(),
             job_queue.clone(),
             extractor.clone(),
             chunk_indexing.clone(),
@@ -105,7 +101,6 @@ impl AppState {
         Self {
             config: Arc::new(config),
             db,
-            blob_storage,
             job_queue,
             ai,
             embedding,

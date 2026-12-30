@@ -355,14 +355,6 @@ pub struct SourceCreationDTO {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceFileCreationDTO {
-    pub icon: Option<String>,
-    pub title: String,
-    pub group_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SourceTextCreationDTO {
     pub icon: Option<String>,
     pub title: String,

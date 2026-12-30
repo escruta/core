@@ -87,6 +87,10 @@ async fn connect_once(
     is_local_mem: bool,
     config: &AppConfig,
 ) -> anyhow::Result<Surreal<Any>> {
+    if !is_local_mem {
+        check_surreal_health(endpoint).await?;
+    }
+
     let surreal_cfg = Config::new()
         .query_timeout(Duration::from_secs(30))
         .transaction_timeout(Duration::from_secs(30));
@@ -135,6 +139,26 @@ async fn connect_once(
     Ok(db)
 }
 
+async fn check_surreal_health(endpoint: &str) -> anyhow::Result<()> {
+    let health_url = format!("{}/health", endpoint.trim_end_matches('/'));
+    let client = reqwest::Client::builder().build()?;
+    let response = client
+        .get(&health_url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|err| {
+            anyhow::Error::new(err).context(format!(
+                "SurrealDB health check failed for {health_url}"
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("SurrealDB health check returned HTTP {status} for {health_url}");
+    }
+    Ok(())
+}
+
 fn is_retryable_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("503")
@@ -142,6 +166,7 @@ fn is_retryable_error(err: &anyhow::Error) -> bool {
         || msg.contains("temporarily")
         || msg.contains("busy")
         || msg.contains("connection refused")
+        || msg.contains("network connection lost")
         || msg.contains("timed out")
         || msg.contains("reset")
         || msg.contains("conflict")

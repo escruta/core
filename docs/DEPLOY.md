@@ -1,6 +1,6 @@
 # Deployment
 
-Cloudflare serverless deployment with the **Cloudflare CLI (`cf`)**: a single Rust Worker (`escruta-core`) + R2, Queues, Durable Objects, and Email Service bindings. Make sure the [prerequisites](../README.md#getting-started) are met.
+Cloudflare serverless deployment with the **Cloudflare CLI (`cf`)**: a single Rust Worker (`escruta-core`) + Queues, Durable Objects, and Email Service bindings. Make sure the [prerequisites](../README.md#getting-started) are met.
 
 ## 1. Install dependencies and sign in to Cloudflare
 
@@ -14,12 +14,11 @@ pnpm exec cf auth login
 Once per account:
 
 ```bash
-pnpm exec cf r2 buckets create --name escruta-uploads
 pnpm exec cf queues create --queue-name escruta-jobs
 pnpm exec cf queues create --queue-name escruta-jobs-dlq
 ```
 
-Ensure your sender domain is onboarded in **Cloudflare Email Service** (`ESCRUTA_MAIL_FROM`). The `EMAIL` binding is declared in `cloudflare.config.ts`; R2 (`UPLOADS`), Queue producer/consumer (`JOBS_QUEUE`), and the `USER_REALTIME_HUB` Durable Object export are also declared there. `wrangler.config.ts` only defines the `worker-build --release` custom build command used by the Wrangler delegate.
+Ensure your sender domain is onboarded in **Cloudflare Email Service** (`ESCRUTA_MAIL_FROM`). The `EMAIL` binding is declared in `cloudflare.config.ts`; Queue producer/consumer (`JOBS_QUEUE`) and the `USER_REALTIME_HUB` Durable Object export are also declared there. `wrangler.config.ts` only defines the `worker-build --release` custom build command used by the Wrangler delegate.
 
 > This Worker configures a 5-minute CPU limit (`limits.cpuMs = 300000` in `cloudflare.config.ts`) and consumes Cloudflare Queues, so deploy on the **Workers Paid** plan.
 
@@ -38,7 +37,7 @@ pnpm exec cf workers secrets update ESCRUTA_AI_BASE_URL --worker escruta-core --
 pnpm exec cf workers secrets update ESCRUTA_AI_API_KEY --worker escruta-core --type secret_text
 pnpm exec cf workers secrets update ESCRUTA_AI_MODEL --worker escruta-core --type secret_text
 pnpm exec cf workers secrets update ESCRUTA_EMBEDDING_MODEL --worker escruta-core --type secret_text
-# Content extraction & web search (TinyFish TinyFetch/TinySearch; uploaded files parsed locally)
+# URL extraction & web search (TinyFish TinyFetch/TinySearch)
 pnpm exec cf workers secrets update ESCRUTA_TINYFISH_API_KEY --worker escruta-core --type secret_text
 ```
 
@@ -52,7 +51,7 @@ See [Configuration](CONFIG.md) for the full variable reference.
 pnpm deploy
 ```
 
-`cf deploy` runs the Wrangler delegate, which executes the custom build command (`worker-build --release`, declared in `wrangler.config.ts`) and writes the Build Output (`.cloudflare/output/v1/`) before uploading `build/index.js` + the Wasm module. The Worker bundle is ~19 MiB uncompressed (well below the 64 MiB Workers limit). `wrangler` remains a devDependency because `cf` delegates Rust Worker build/dev to Wrangler; there is no `wrangler.jsonc`.
+`cf deploy` runs the Wrangler delegate, which executes the custom build command (`worker-build --release`, declared in `wrangler.config.ts`) and writes the Build Output (`.cloudflare/output/v1/`) before uploading `build/index.js` + the Wasm module. The Worker bundle is ~6.1 MiB uncompressed (well below the 64 MiB Workers limit). `wrangler` remains a devDependency because `cf` delegates Rust Worker build/dev to Wrangler; there is no `wrangler.jsonc`.
 
 To validate/build the bundle locally without deploying:
 

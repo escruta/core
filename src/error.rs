@@ -58,9 +58,6 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
-    #[error("File too large")]
-    PayloadTooLarge,
-
     #[error("Too many requests: {0}")]
     RateLimitExceeded(String),
 
@@ -158,14 +155,6 @@ impl IntoResponse for AppError {
             AppError::Conflict(msg) => (
                 StatusCode::CONFLICT,
                 ProblemDetail::new(StatusCode::CONFLICT, "Conflict", Some(msg)),
-            ),
-            AppError::PayloadTooLarge => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                ProblemDetail::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "File too large",
-                    Some("The uploaded file exceeds the maximum allowed size.".to_string()),
-                ),
             ),
             AppError::RateLimitExceeded(msg) => (
                 StatusCode::TOO_MANY_REQUESTS,

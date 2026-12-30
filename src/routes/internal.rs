@@ -2,7 +2,7 @@ use crate::auth::{AppJson, AppPath};
 use crate::error::{AppError, AppResult};
 use crate::services::queue::JobExecutionOutcome;
 use crate::services::realtime::constant_time_secret_eq;
-use crate::services::storage::INTERNAL_SECRET_HEADER;
+use crate::services::INTERNAL_SECRET_HEADER;
 use crate::state::AppState;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;

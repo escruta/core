@@ -140,6 +140,7 @@ impl fmt::Display for SourceStatus {
 pub enum SourceType {
     #[serde(rename = "Website", alias = "WEBSITE")]
     Website,
+    /// Retained so historical `FILE` source rows remain readable.
     #[serde(rename = "File", alias = "FILE")]
     File,
     #[serde(rename = "Text", alias = "TEXT")]

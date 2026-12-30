@@ -44,7 +44,6 @@ export default defineConfig({
         worker: "escruta-core",
         exportName: "UserRealtimeHub",
       }),
-      UPLOADS: bindings.r2({ name: "escruta-uploads" }),
       JOBS_QUEUE: bindings.queue({ name: "escruta-jobs" }),
       EMAIL: bindings.sendEmail(),
     },

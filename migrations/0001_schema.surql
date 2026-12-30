@@ -185,8 +185,6 @@ DEFINE FIELD IF NOT EXISTS job_type ON TABLE source_jobs TYPE source_job_type;
 DEFINE FIELD IF NOT EXISTS status ON TABLE source_jobs TYPE job_status DEFAULT 'PENDING';
 DEFINE FIELD IF NOT EXISTS result ON TABLE source_jobs TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS error_message ON TABLE source_jobs TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS storage_key ON TABLE source_jobs TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS file_name ON TABLE source_jobs TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS version ON TABLE source_jobs TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE source_jobs TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE source_jobs TYPE option<datetime>;

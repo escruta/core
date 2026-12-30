@@ -6,12 +6,12 @@ use crate::services::ai::OpenAiProvider;
 use crate::services::email::WorkerEmailService;
 use crate::services::embedding::{build_embedding_provider, build_embeddings_url};
 use crate::services::extractor::build_content_extractor;
-use crate::services::queue::{JobExecutionOutcome, QueueJobKind, QueueJobMessage};
+use crate::services::queue::{
+    JobExecutionOutcome, QueueJobKind, QueueJobMessage, WorkerQueueJobQueue,
+};
 use crate::services::realtime::{
     RealtimeEnvelope, WorkerRealtimePublisher, verify_ws_ticket_with_secret,
 };
-use crate::services::storage::WorkerR2BlobStorage;
-use crate::services::queue::WorkerQueueJobQueue;
 use crate::state::AppState;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -159,14 +159,12 @@ async fn build_runtime(env: &Env) -> anyhow::Result<WorkerRuntime> {
 
     let extractor = build_content_extractor(&config)?;
     let email_sender = Arc::new(WorkerEmailService::new(env, &config)?);
-    let blob_storage = Arc::new(WorkerR2BlobStorage::new(env.clone()));
     let job_queue = Arc::new(WorkerQueueJobQueue::new(env.clone()));
     let realtime_publisher = Arc::new(WorkerRealtimePublisher::new(env)?);
 
     let state = AppState::build(
         config,
         database,
-        blob_storage,
         job_queue,
         realtime_publisher,
         ai,

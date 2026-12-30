@@ -57,7 +57,6 @@ Runtime defaults are declared in `cloudflare.config.ts` (`bindings.text(...)`), 
 
 | Binding            | Type                | Purpose                                                              |
 | ------------------ | ------------------- | -------------------------------------------------------------------- |
-| `UPLOADS`          | R2 Bucket           | Temporary storage for uploaded source files (deleted after indexing) |
 | `JOBS_QUEUE`       | Queue Producer      | Enqueues background source/tool jobs                                 |
 | `escruta-jobs`     | Queue Consumer      | Runs `#[event(queue)]` in the Rust Worker directly                   |
 | `USER_REALTIME_HUB`| Durable Object      | Per-user WebSocket Hibernation notification hub                      |

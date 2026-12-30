@@ -25,8 +25,7 @@ ESCRUTA_EMBEDDING_MODEL=text-embedding-3-small
 # ESCRUTA_EMBEDDING_INDEX_TYPE=HNSW
 # ESCRUTA_EMBEDDING_BATCH_SIZE=64
 
-# Content extraction & web search (TinyFish TinyFetch for URLs, TinySearch for web search;
-# uploaded PDF/Office/CSV/HTML files are parsed locally in Rust)
+# URL extraction & web search (TinyFish TinyFetch for URLs, TinySearch for web search)
 # TinyFish powers TinyFetch (URL -> Markdown) and TinySearch (web search) with generous free tiers:
 ESCRUTA_TINYFISH_API_KEY=tf-...
 # Web search tools are hidden when the key is missing

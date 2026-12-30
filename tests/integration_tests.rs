@@ -19,7 +19,7 @@ use escruta_core::services::embedding::{EmbeddingProvider, NoopEmbeddingProvider
 use escruta_core::services::extractor::ContentExtractor;
 use escruta_core::services::queue::{JobQueue, QueueJobKind, QueueJobMessage};
 use escruta_core::services::realtime::RealtimePublisher;
-use escruta_core::services::storage::{BlobStorage, INTERNAL_SECRET_HEADER};
+use escruta_core::services::INTERNAL_SECRET_HEADER;
 use escruta_core::services::web_search::{WebSearchResult, WebSearchService};
 use escruta_core::state::AppState;
 use http_body_util::BodyExt;
@@ -62,18 +62,6 @@ struct MockContentExtractor {
 
 #[async_trait]
 impl ContentExtractor for MockContentExtractor {
-    async fn extract_bytes(&self, _bytes: Vec<u8>, filename: &str) -> AppResult<ExtractorResponse> {
-        Ok(self
-            .extract_responses
-            .lock()
-            .get(filename)
-            .cloned()
-            .unwrap_or(ExtractorResponse {
-                title: Some(filename.to_string()),
-                content: Some(format!("Extracted content from file {filename}.")),
-            }))
-    }
-
     async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse> {
         Ok(self
             .extract_responses
@@ -323,47 +311,6 @@ impl RealtimePublisher for RecordingRealtimePublisher {
     }
 }
 
-#[derive(Default)]
-struct TestBlobStorage {
-    objects: Mutex<HashMap<String, Vec<u8>>>,
-}
-
-impl TestBlobStorage {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn len(&self) -> usize {
-        self.objects.lock().len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.objects.lock().is_empty()
-    }
-}
-
-#[async_trait]
-impl BlobStorage for TestBlobStorage {
-    async fn put(
-        &self,
-        key: &str,
-        data: bytes::Bytes,
-        _content_type: Option<&str>,
-    ) -> AppResult<()> {
-        self.objects.lock().insert(key.to_string(), data.to_vec());
-        Ok(())
-    }
-
-    async fn get(&self, key: &str) -> AppResult<Option<Vec<u8>>> {
-        Ok(self.objects.lock().get(key).cloned())
-    }
-
-    async fn delete(&self, key: &str) -> AppResult<()> {
-        self.objects.lock().remove(key);
-        Ok(())
-    }
-}
-
 struct RecordingJobQueue {
     tx: Option<mpsc::UnboundedSender<QueueJobMessage>>,
     recorded: Mutex<Vec<QueueJobMessage>>,
@@ -412,7 +359,6 @@ struct TestEnv {
     email: Arc<MockEmailSender>,
     ai: Arc<MockAiProvider>,
     extractor: Arc<MockContentExtractor>,
-    blobs: Arc<TestBlobStorage>,
     queue: Arc<RecordingJobQueue>,
     realtime: Arc<RecordingRealtimePublisher>,
 }
@@ -511,7 +457,6 @@ async fn setup_test_env_inner(
     let ai = Arc::new(MockAiProvider::default());
     let extractor = Arc::new(MockContentExtractor::default());
     let email = Arc::new(MockEmailSender::default());
-    let blobs = Arc::new(TestBlobStorage::new());
     let realtime = Arc::new(RecordingRealtimePublisher::default());
 
     let (queue, maybe_rx) = if auto_consume_queue {
@@ -524,7 +469,6 @@ async fn setup_test_env_inner(
     let state = AppState::build(
         config.clone(),
         database,
-        blobs.clone(),
         queue.clone(),
         realtime.clone(),
         ai.clone(),
@@ -564,7 +508,6 @@ async fn setup_test_env_inner(
         email,
         ai,
         extractor,
-        blobs,
         queue,
         realtime,
     }
@@ -1657,7 +1600,7 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
 }
 
 #[tokio::test]
-async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
+async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() {
     let env = setup_test_env().await;
     let (_, token) = register_user(&env, "Full Coverage User").await;
 
@@ -1738,57 +1681,23 @@ async fn remaining_endpoints_upload_summaries_conversations_sse_and_recovery() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 3. Reject unsupported audio upload (.mp3), then test valid multipart upload -> extract job -> READY
-    let boundary = "----EscrutaTestBoundary";
-    let audio_body = format!(
-        "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
-         Lecture Audio\r\n\
-         --{boundary}\r\n\
-         Content-Disposition: form-data; name=\"file\"; filename=\"lecture.mp3\"\r\n\
-         Content-Type: audio/mpeg\r\n\r\n\
-         ID3fakeaudio\r\n\
-         --{boundary}--\r\n"
-    );
-    let audio_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/notebooks/{nb1_id}/sources/upload"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(Body::from(audio_body))
-        .unwrap();
-    let audio_resp = env.app.clone().oneshot(audio_req).await.unwrap();
-    assert_eq!(audio_resp.status(), StatusCode::BAD_REQUEST);
-
-    let multipart_body = format!(
-        "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
-         Uploaded Notes\r\n\
-         --{boundary}\r\n\
-         Content-Disposition: form-data; name=\"file\"; filename=\"paper.txt\"\r\n\
-         Content-Type: text/plain\r\n\r\n\
-         Quantum entanglement connects distant particles.\r\n\
-         --{boundary}--\r\n"
-    );
-    let upload_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/notebooks/{nb1_id}/sources/upload"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(Body::from(multipart_body))
-        .unwrap();
-    let upload_resp = env.app.clone().oneshot(upload_req).await.unwrap();
-    assert_eq!(upload_resp.status(), StatusCode::CREATED);
-    let upload_bytes = upload_resp.into_body().collect().await.unwrap().to_bytes();
-    let uploaded: Value = serde_json::from_slice(&upload_bytes).unwrap();
-    assert_eq!(uploaded["type"], "File");
-    let source_id = uploaded["id"].as_str().unwrap().to_string();
+    // 3. Create text source and wait for background extraction
+    let (status, body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb1_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Quantum Notes",
+            "content": "Quantum entanglement connects distant particles."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let source_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -2259,7 +2168,7 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
 }
 
 #[tokio::test]
-async fn serverless_r2_queue_internal_worker_auth_and_retries() {
+async fn serverless_queue_internal_worker_auth_and_retries() {
     let env = setup_test_env_manual_queue().await;
     let (_, token) = register_user(&env, "Serverless Queue Tester").await;
 
@@ -2277,38 +2186,24 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
         .unwrap()
         .to_string();
 
-    // 1. Multipart upload writes object to BlobStorage (R2) and enqueues a Source job (does NOT run inline)
-    let boundary = "----ServerlessR2Boundary";
-    let multipart_body = format!(
-        "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
-         Cloudflare Notes\r\n\
-         --{boundary}\r\n\
-         Content-Disposition: form-data; name=\"file\"; filename=\"cf.txt\"\r\n\
-         Content-Type: text/plain\r\n\r\n\
-         Cloudflare Queues and R2 decouple background jobs from HTTP requests.\r\n\
-         --{boundary}--\r\n"
-    );
-    let upload_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/notebooks/{nb_id}/sources/upload"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(Body::from(multipart_body))
-        .unwrap();
-    let upload_resp = env.app.clone().oneshot(upload_req).await.unwrap();
-    assert_eq!(upload_resp.status(), StatusCode::CREATED);
-    let upload_bytes = upload_resp.into_body().collect().await.unwrap().to_bytes();
-    let source_id = serde_json::from_slice::<Value>(&upload_bytes).unwrap()["id"]
+    // 1. Text source enqueues a Source job (does NOT run inline)
+    let (status, src_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({
+            "title": "Cloudflare Notes",
+            "content": "Cloudflare Queues decouple background jobs from HTTP requests."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let source_id = serde_json::from_str::<Value>(&src_body).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
 
-    // Blob exists in R2 storage and job is queued without having run yet
-    assert_eq!(env.blobs.len(), 1, "uploaded file must be stored in BlobStorage (R2)");
     let queued = env.queue.take_messages();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].kind, QueueJobKind::Source);
@@ -2349,7 +2244,7 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
         StatusCode::UNAUTHORIZED
     );
 
-    // 3. Valid internal worker invocation processes job, sets source READY, and deletes R2 blob
+    // 3. Valid internal worker invocation processes job and sets source READY
     let valid_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{extract_job_id}"))
@@ -2360,11 +2255,6 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
         .unwrap();
     let worker_resp = env.app.clone().oneshot(valid_req).await.unwrap();
     assert_eq!(worker_resp.status(), StatusCode::OK);
-    assert!(
-        env.blobs.is_empty(),
-        "temporary R2 blob must be deleted after extraction completes"
-    );
-
     let (_, ready_body) = send_json(
         &env.app,
         Method::GET,
@@ -2454,8 +2344,8 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
         "FAILED"
     );
 
-    // 5. Large responses (> 1KB) must not be gzip-encoded by the container even when
-    // workerd injects `Accept-Encoding: br, gzip` on internal container subrequests.
+    // 5. Large responses (> 1KB) must not be gzip-encoded by the Worker even when
+    // workerd injects `Accept-Encoding: br, gzip` on internal subrequests.
     let large_content = "Linear algebra fundamentals and vector spaces. ".repeat(60);
     let (status, large_src_body) = send_json(
         &env.app,
@@ -2528,7 +2418,7 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
     assert_eq!(large_resp.status(), StatusCode::OK);
     assert!(
         large_resp.headers().get("content-encoding").is_none(),
-        "container must not gzip-encode responses when edge handles compression"
+        "Worker must not gzip-encode responses when edge handles compression"
     );
     let large_resp_bytes = http_body_util::BodyExt::collect(large_resp.into_body())
         .await
@@ -2538,54 +2428,34 @@ async fn serverless_r2_queue_internal_worker_auth_and_retries() {
     assert_eq!(large_json["status"], "READY");
     assert!(large_json["content"].as_str().unwrap().len() > 2000);
 
-    // 6. Final-attempt failure callback marks stuck source job & source FAILED and deletes R2 blob.
-    let fail_boundary = "----ServerlessFailBoundary";
-    let fail_multipart = format!(
-        "--{fail_boundary}\r\n\
-         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
-         Broken File\r\n\
-         --{fail_boundary}\r\n\
-         Content-Disposition: form-data; name=\"file\"; filename=\"broken.md\"\r\n\
-         Content-Type: text/markdown\r\n\r\n\
-         # Broken test\r\n\
-         --{fail_boundary}--\r\n"
-    );
-    let fail_upload_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/notebooks/{nb_id}/sources/upload"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={fail_boundary}"),
-        )
-        .body(Body::from(fail_multipart))
-        .unwrap();
-    let fail_upload_resp = env.app.clone().oneshot(fail_upload_req).await.unwrap();
-    assert_eq!(fail_upload_resp.status(), StatusCode::CREATED);
-    let fail_upload_bytes = fail_upload_resp.into_body().collect().await.unwrap().to_bytes();
-    let fail_src_id = serde_json::from_slice::<Value>(&fail_upload_bytes).unwrap()["id"]
+    // 6. Final-attempt failure callback marks stuck source job & source FAILED.
+    let (status, fail_src_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/text"),
+        Some(&token),
+        Some(json!({ "title": "Broken Source", "content": "# Broken test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let fail_src_id = serde_json::from_str::<Value>(&fail_src_body).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
     let fail_msgs = env.queue.take_messages();
     assert_eq!(fail_msgs.len(), 1);
     let fail_job_id = fail_msgs[0].job_id;
-    assert_eq!(env.blobs.len(), 1);
 
     let fail_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{fail_job_id}/fail"))
         .header(INTERNAL_SECRET_HEADER, &env.state.config.internal_secret)
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"reason":"Container timed out"}"#))
+        .body(Body::from(r#"{"reason":"Worker timed out"}"#))
         .unwrap();
     assert_eq!(
         env.app.clone().oneshot(fail_req).await.unwrap().status(),
         StatusCode::OK
-    );
-    assert!(
-        env.blobs.is_empty(),
-        "R2 blob must be cleaned up when final failure callback runs"
     );
     let (_, failed_src_body) = send_json(
         &env.app,

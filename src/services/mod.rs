@@ -18,7 +18,6 @@ pub mod realtime;
 pub mod retrieval;
 mod service_http;
 pub mod source_jobs;
-pub mod storage;
 pub mod think_parser;
 pub mod token;
 pub mod tools_generation;
@@ -27,6 +26,8 @@ pub mod web_search;
 use crate::db::{Db, rid};
 use surrealdb::types::RecordId;
 use uuid::Uuid;
+
+pub const INTERNAL_SECRET_HEADER: &str = "x-escruta-internal-secret";
 
 /// Updates `notebooks.last_activity_at` if it is NONE or older than 2 minutes.
 pub async fn touch_notebook_last_activity(

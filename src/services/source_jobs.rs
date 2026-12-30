@@ -13,7 +13,6 @@ use crate::services::graph_rag::GraphRagService;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
 use crate::services::realtime::RealtimeService;
-use crate::services::storage::BlobStorage;
 use crate::runtime::Instant;
 use crate::services::touch_notebook_last_activity;
 use axum::http::StatusCode;
@@ -71,7 +70,6 @@ const NOTEBOOK_SUMMARY_SCHEMA: &str = r#"{"summary": "string", "topics": ["strin
 #[derive(Clone)]
 pub struct SourceJobService {
     db: Db,
-    blob_storage: Arc<dyn BlobStorage>,
     job_queue: Arc<dyn JobQueue>,
     extractor: Arc<dyn ContentExtractor>,
     chunk_indexing: ChunkIndexingService,
@@ -90,7 +88,6 @@ impl SourceJobService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Db,
-        blob_storage: Arc<dyn BlobStorage>,
         job_queue: Arc<dyn JobQueue>,
         extractor: Arc<dyn ContentExtractor>,
         chunk_indexing: ChunkIndexingService,
@@ -103,7 +100,6 @@ impl SourceJobService {
     ) -> Self {
         Self {
             db,
-            blob_storage,
             job_queue,
             extractor,
             chunk_indexing,
@@ -123,8 +119,6 @@ impl SourceJobService {
         &self,
         source_id: Uuid,
         notebook_id: Uuid,
-        storage_key: Option<String>,
-        file_name: Option<String>,
     ) -> AppResult<Uuid> {
         let job_id = Uuid::now_v7();
         let now = Utc::now();
@@ -136,8 +130,6 @@ impl SourceJobService {
                     notebook: $notebook,
                     job_type: 'EXTRACT',
                     status: 'PENDING',
-                    storage_key: $storage_key,
-                    file_name: $file_name,
                     version: 0,
                     created_at: $now,
                     updated_at: $now
@@ -147,8 +139,6 @@ impl SourceJobService {
             .bind(("id", rid("source_jobs", job_id)))
             .bind(("source", Some(rid("sources", source_id))))
             .bind(("notebook", Some(rid("notebooks", notebook_id))))
-            .bind(("storage_key", storage_key))
-            .bind(("file_name", file_name))
             .bind(("now", now))
             .await?
             .check()?;
@@ -484,9 +474,6 @@ impl SourceJobService {
                     .bind(("result", job.result.clone()))
                     .bind(("now", now))
                     .await;
-                if let Some(ref key) = job.storage_key {
-                    let _ = self.blob_storage.delete(key).await;
-                }
                 job.status = JobStatus::Completed.as_db_str().to_string();
                 self.publish_completion(&job, job_type, owner_id).await;
                 JobExecutionOutcome::Ack
@@ -630,9 +617,6 @@ impl SourceJobService {
                 let _ = touch_notebook_last_activity(&self.db, nb_id).await;
             }
         }
-        if let Some(ref key) = job.storage_key {
-            let _ = self.blob_storage.delete(key).await;
-        }
         job.error_message = Some(err_msg);
         job.status = JobStatus::Failed.as_db_str().to_string();
         self.publish_failure(job, job_type).await;
@@ -655,21 +639,13 @@ impl SourceJobService {
             .transpose()?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Source no longer exists")))?;
 
-        let (extracted_title, content) = if let Some(ref key) = job.storage_key {
-            let bytes = self.blob_storage.get(key).await?.ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!(
-                    "Uploaded file object '{key}' no longer exists in storage"
-                ))
-            })?;
-            let fname = job.file_name.as_deref().unwrap_or("upload.bin");
-            let resp = self.extractor.extract_bytes(bytes, fname).await?;
-            (None, resp.content.unwrap_or_default())
-        } else if let Some(link) = source.link.as_deref().filter(|l| !l.trim().is_empty()) {
-            let resp = self.extractor.extract_url(link).await?;
-            (resp.title, resp.content.unwrap_or_default())
-        } else {
-            (Some(source.title.clone()), source.content.clone())
-        };
+        let (extracted_title, content) =
+            if let Some(link) = source.link.as_deref().filter(|l| !l.trim().is_empty()) {
+                let resp = self.extractor.extract_url(link).await?;
+                (resp.title, resp.content.unwrap_or_default())
+            } else {
+                (Some(source.title.clone()), source.content.clone())
+            };
 
         if content.trim().is_empty() {
             return Err(AppError::Internal(anyhow::anyhow!(

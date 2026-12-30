@@ -8,7 +8,7 @@
    cargo install worker-build --version 0.9.0 --locked
    ```
 2. Copy `.dev.vars.example` to `.dev.vars` and fill in your SurrealDB + AI credentials.
-3. Start the local Cloudflare Workers runtime (`cf dev` delegates to Wrangler, which runs `worker-build --release` and serves R2 + Queues + Durable Objects + Email locally):
+3. Start the local Cloudflare Workers runtime (`cf dev` delegates to Wrangler, which runs `worker-build --release` and serves Queues + Durable Objects + Email locally):
    ```bash
    pnpm install
    pnpm dev
