@@ -495,8 +495,6 @@ impl ToolsGenerationService {
         GenerationJobResponse::from_row(job, deserialize_options(job.options.as_deref()))
     }
 
-    /// Executes a single queued tool generation job idempotently.
-    /// Invoked by `POST /internal/jobs/tool/{jobId}` from the Cloudflare Queue consumer.
     pub async fn process_job(
         &self,
         job_id: Uuid,
@@ -650,8 +648,6 @@ impl ToolsGenerationService {
         }
     }
 
-    /// Marks a non-terminal tool generation job as FAILED when the Queue consumer
-    /// exhausts retries due to Worker/network timeouts or crashes.
     pub async fn fail_job(&self, job_id: Uuid, reason: &str) {
         let res = self
             .db

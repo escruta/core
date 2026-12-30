@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-// ======================== Auth & User DTOs ========================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,7 +97,6 @@ pub struct CompleteRegistrationRequest {
     pub name: String,
 }
 
-// ======================== Session DTOs ========================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +109,6 @@ pub struct SessionResponseDTO {
     pub current: bool,
 }
 
-// ======================== Folder DTOs ========================
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,7 +148,6 @@ impl From<&FolderRow> for FolderResponseDTO {
     }
 }
 
-// ======================== Notebook DTOs ========================
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,7 +231,6 @@ pub struct NotebookSummaryDTO {
     pub topics: Vec<String>,
 }
 
-// ======================== Note & NoteGroup DTOs ========================
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -344,7 +339,6 @@ impl From<&NoteGroupRow> for NoteGroupResponseDTO {
     }
 }
 
-// ======================== Source & SourceGroup DTOs ========================
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -515,7 +509,6 @@ pub struct ExtractorResponse {
     pub content: Option<String>,
 }
 
-// ======================== Chat & Conversation DTOs ========================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -734,7 +727,6 @@ pub struct ConversationMessagesResponse {
     pub messages: Vec<MessageResponse>,
 }
 
-// ======================== Learning Memory DTOs ========================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -802,7 +794,6 @@ pub struct LearningSignalRequest {
     pub detail: Option<String>,
 }
 
-// ======================== Tools Generation DTOs ========================
 
 pub const VALID_QUESTION_TYPES: &[&str] = &["multiple_choice", "true_false", "short_answer"];
 pub const VALID_STUDY_GUIDE_SECTIONS: &[&str] = &[
@@ -1127,7 +1118,6 @@ pub struct QuestionnaireResponse {
     pub questions: Vec<Question>,
 }
 
-/// Simple email validation matching Jakarta `@Email` practical rules.
 pub fn is_valid_email(email: &str) -> bool {
     let trimmed = email.trim();
     if trimmed.is_empty() || trimmed.len() > 254 || trimmed.contains(char::is_whitespace) {
@@ -1145,7 +1135,6 @@ pub fn is_valid_email(email: &str) -> bool {
     domain.contains('.')
 }
 
-/// Validates an `http://` or `https://` URL with a host.
 pub fn is_valid_http_url(raw: &str) -> bool {
     match url::Url::parse(raw.trim()) {
         Ok(parsed) => {

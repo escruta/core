@@ -33,8 +33,6 @@ const MAX_EXACT_PHRASE_LENGTH: usize = 200;
 const MAX_WEB_SEARCH_QUERY_LENGTH: usize = 1_000;
 const MAX_FETCHED_WEB_PAGE_CHARS: usize = 24_000;
 
-/// Per-request toolset exposed to the chat model so conversations execute as an
-/// observable, multistep research/tutoring agent grounded in notebook sources.
 pub struct NotebookAgentToolset {
     notebook_id: Uuid,
     mode: ChatMode,

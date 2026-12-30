@@ -1,6 +1,6 @@
 # Escruta - Core
 
-Serverless core backend engine for the Escruta research assistant platform, running **directly on Cloudflare Workers as Rust/WASM** with [`workers-rs`](https://developers.cloudflare.com/workers/languages/rust/) (`worker` v0.9.0) and configured with the **Cloudflare CLI** (`cf` + `cloudflare.config.ts`). No Cloudflare Containers and no Docker image are used.
+Serverless core backend engine for the Escruta research assistant platform, running **directly on Cloudflare Workers as Rust/WASM** with [`workers-rs`](https://developers.cloudflare.com/workers/languages/rust/) (`worker` v0.9.0) and configured with the **Cloudflare CLI** (`cf` + `cloudflare.config.ts`).
 
 Bindings: **Cloudflare Queues + Durable Objects + Cloudflare Email Service + SurrealDB Earth**.
 
@@ -56,11 +56,11 @@ Everything else is optional or has a default. Embeddings reuse `ESCRUTA_AI_BASE_
 
 ### Configuration files
 
-| File                   | Responsibility                                                                     |
-| ---------------------- | ---------------------------------------------------------------------------------- |
-| `.dev.vars.example`    | Template for local secrets and overrides (`.dev.vars`)                             |
-| `cloudflare.config.ts` | Worker vars/defaults, bindings, Queue triggers, Durable Object exports, and limits |
-| `wrangler.config.ts`   | Tooling-only `worker-build --release` build command used by the Wrangler delegate  |
+| File                   | Responsibility                                                                    |
+| ---------------------- | --------------------------------------------------------------------------------- |
+| `.dev.vars.example`    | Template for local secrets and overrides (`.dev.vars`)                            |
+| `cloudflare.config.ts` | Worker vars/defaults, bindings, Queue triggers, and Durable Object exports        |
+| `wrangler.config.ts`   | Tooling-only `worker-build --release` build command used by the Wrangler delegate |
 
 Production secrets are managed with `cf`:
 

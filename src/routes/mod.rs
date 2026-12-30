@@ -22,7 +22,7 @@ use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
 use axum::Router;
 
-const MAX_BODY_SIZE_BYTES: usize = 50 * 1024 * 1024; // 50MB
+const MAX_BODY_SIZE_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()

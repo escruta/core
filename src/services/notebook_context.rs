@@ -20,7 +20,6 @@ struct DbNotebookQuestionsRow {
     example_questions_cache: Option<DbExampleQuestionsCache>,
 }
 
-/// Stateless notebook context and example-questions cache backed by SurrealDB.
 #[derive(Clone)]
 pub struct NotebookContextService {
     db: Db,

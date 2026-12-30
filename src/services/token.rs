@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 const MAX_USER_AGENT_LENGTH: usize = 500;
 
-/// Stateless SurrealDB-backed access token & session service.
 #[derive(Clone)]
 pub struct TokenService {
     db: Db,

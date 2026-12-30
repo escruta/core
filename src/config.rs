@@ -53,8 +53,6 @@ pub struct AppConfig {
     pub db_token: String,
     pub db_auth_level: DbAuthLevel,
     pub db_auto_migrate: bool,
-    /// Shared secret used to authenticate internal job routes and sign
-    /// short-lived WebSocket connection tickets.
     pub internal_secret: String,
     pub ws_ticket_ttl_seconds: u64,
     pub ai_base_url: String,
@@ -62,57 +60,40 @@ pub struct AppConfig {
     pub ai_model: String,
     pub ai_session_header: String,
     pub ai_session_id: String,
-    /// OpenAI-compatible embeddings endpoint base URL (defaults to `ai_base_url`).
     pub embedding_base_url: String,
-    /// API key for the embeddings endpoint (defaults to `ai_api_key`).
     pub embedding_api_key: String,
-    /// Embedding model ID (e.g. `text-embedding-3-small`). Empty disables embeddings.
     pub embedding_model: String,
-    /// Vector dimensionality used for SurrealDB's vector index and validation.
     pub embedding_dimensions: usize,
-    /// Whether `dimensions` was explicitly configured and should be forwarded to `/v1/embeddings`.
     pub embedding_send_dimensions: bool,
-    /// SurrealDB 4 vector index strategy (`HNSW` or `DISKANN`).
     pub embedding_index_type: EmbeddingIndexType,
-    /// Maximum number of chunks sent per `/v1/embeddings` batch request.
     pub embedding_batch_size: usize,
     pub session_expiration_seconds: u64,
     pub auth_code_length: usize,
     pub auth_code_ttl_seconds: u64,
     pub auth_code_max_attempts: i64,
     pub auth_verification_token_ttl_seconds: u64,
-    /// Sender address for Cloudflare Email Service transactional emails.
     pub mail_from: String,
-    /// Log verification code at INFO level when no email transport is configured.
     pub mail_log_code: bool,
     pub jobs_summary_parallelism: usize,
     pub jobs_summary_max_chunks: usize,
-    /// Enable automatic background Knowledge Graph extraction & GraphRAG tools.
     pub graph_rag_enabled: bool,
-    /// Max source chunks sampled per source for LLM entity/relation extraction.
     pub graph_rag_max_chunks: usize,
-    /// Parallel LLM extraction windows per `INDEX_GRAPH` job.
     pub graph_rag_parallelism: usize,
     pub rate_limit_enabled: bool,
     pub rate_limit_auth: i64,
     pub rate_limit_chat: i64,
     pub rate_limit_window_seconds: u64,
-    /// API key for TinyFish TinyFetch / TinySearch.
     pub tinyfish_api_key: String,
     pub tinyfish_fetch_url: String,
     pub tinyfish_search_url: String,
-    /// Enable the agent web search tools (`webSearch` / `fetchUrl`) when TinyFish is configured.
     pub web_search_enabled: bool,
     pub web_search_max_results: usize,
-    /// Optional country/language hints forwarded to TinyFish TinySearch.
     pub web_search_location: String,
     pub web_search_language: String,
-    /// Maximum queue delivery attempts (`1 + maxRetries`) before a job is marked FAILED.
     pub job_max_attempts: u32,
 }
 
 impl AppConfig {
-    /// Loads configuration from an arbitrary key/value source (e.g. the Worker `Env`).
     pub fn from_lookup<F>(get: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -244,20 +225,14 @@ impl AppConfig {
         }
     }
 
-    /// Returns `true` when an OpenAI-compatible embedding model is configured.
     pub fn is_embeddings_enabled(&self) -> bool {
         !self.embedding_model.trim().is_empty()
     }
 
-    /// Returns `true` when web search is enabled and the TinyFish API key is configured.
     pub fn is_web_search_configured(&self) -> bool {
         self.web_search_enabled && !self.tinyfish_api_key.is_empty()
     }
 
-    /// Returns a clean SurrealDB 4 endpoint suitable for `surrealdb::engine::any::connect`.
-    /// Accepts SurrealDB Earth endpoints (e.g. `https://<instance-id>.surrealdb.earth/rpc` or
-    /// `wss://<instance-id>.surrealdb.earth/rpc`), local HTTP/WebSocket URLs, and embedded
-    /// `mem://` / `memory` / `surrealkv://` paths.
     pub fn surreal_endpoint(&self) -> anyhow::Result<String> {
         normalize_surreal_url(&self.db_url)
     }
@@ -280,8 +255,6 @@ pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
-        // Bare hostnames like `<instance-id>.surrealdb.earth` default to stateless HTTPS RPC
-        // so serverless Workers never hold idle persistent sockets open.
         format!("https://{trimmed}")
     };
 
@@ -291,8 +264,6 @@ pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
         other => anyhow::bail!("Unsupported SurrealDB URL scheme: {other}"),
     }
 
-    // SurrealDB's Rust SDK joins `rpc` and `health` onto the base URL.
-    // Strip any trailing `/rpc` or `/` from Earth Studio endpoints so the SDK never produces `/rpc/rpc`.
     let stripped = {
         let path = parsed.path().trim_end_matches('/');
         path.strip_suffix("/rpc").unwrap_or(path).to_string()

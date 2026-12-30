@@ -21,9 +21,6 @@ struct FailJobPayload {
     reason: Option<String>,
 }
 
-/// Internal serverless job execution routes invoked exclusively by the
-/// Cloudflare Queue consumer Worker (blocked from public traffic at the Worker edge
-/// and authenticated with `x-escruta-internal-secret`).
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/internal/jobs/source/{jobId}", post(process_source_job))

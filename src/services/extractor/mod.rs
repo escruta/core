@@ -20,7 +20,6 @@ trait UrlExtractor: Send + Sync {
     async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse>;
 }
 
-/// Delegates URL extraction to TinyFish TinyFetch.
 pub struct ServiceContentExtractor {
     url_extractor: Arc<dyn UrlExtractor>,
 }
@@ -50,8 +49,6 @@ impl ContentExtractor for ServiceContentExtractor {
     }
 }
 
-/// Builds the TinyFish-backed content extractor. Missing API keys do not abort startup;
-/// extraction requests fail with a clear configuration error until the key is provided.
 pub fn build_content_extractor(config: &AppConfig) -> anyhow::Result<Arc<dyn ContentExtractor>> {
     let client = build_http_client(
         Some("escruta-core/0.1"),

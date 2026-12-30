@@ -1,5 +1,3 @@
-//! Workers runtime shims: `worker::Delay`, `spawn_local`, and `web_time::Instant`
-//! (std `Instant` panics on WASM).
 
 pub use web_time::Instant;
 use std::time::Duration;
@@ -22,7 +20,6 @@ where
     ::worker::wasm_bindgen_futures::spawn_local(future);
 }
 
-// Host test harness only.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn<F>(future: F)
 where

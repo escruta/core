@@ -29,7 +29,6 @@ use uuid::Uuid;
 
 pub const INTERNAL_SECRET_HEADER: &str = "x-escruta-internal-secret";
 
-/// Updates `notebooks.last_activity_at` if it is NONE or older than 2 minutes.
 pub async fn touch_notebook_last_activity(
     db: &Db,
     notebook_id: Uuid,
@@ -49,7 +48,6 @@ pub async fn touch_notebook_last_activity(
     Ok(updated.len() as u64)
 }
 
-/// Checks whether the user owns the specified notebook.
 pub async fn is_user_notebook_owner(
     db: &Db,
     notebook_id: Uuid,

@@ -6,7 +6,6 @@ description = "Serverless core backend engine for the Escruta research assistant
 
 [features]
 default = []
-# Embedded SurrealDB 4 (`mem://`) for host-side integration tests.
 embedded = ["surrealdb/kv-mem"]
 
 [lib]

@@ -20,8 +20,6 @@ struct TraceState {
     last_turn_reasoning: String,
 }
 
-/// Thread-safe per-turn recorder for chronological agent execution steps,
-/// streamed model thoughts, and generated text segments.
 #[derive(Clone)]
 pub struct AgentTraceRecorder {
     inner: Arc<Mutex<TraceState>>,

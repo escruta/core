@@ -1,12 +1,10 @@
 BEGIN TRANSACTION;
 
--- ======================== Migration Tracking ========================
 
 DEFINE TABLE IF NOT EXISTS _migrations TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS description ON TABLE _migrations TYPE string;
 DEFINE FIELD IF NOT EXISTS applied_at ON TABLE _migrations TYPE datetime DEFAULT time::now();
 
--- ======================== SurrealDB 4 Named Types ========================
 
 DEFINE TYPE IF NOT EXISTS chat_mode AS 'NORMAL' | 'LEARNING';
 DEFINE TYPE IF NOT EXISTS conversation_status AS 'IDLE' | 'GENERATING' | 'FAILED';
@@ -52,13 +50,11 @@ DEFINE TYPE IF NOT EXISTS thinking_step_item AS {
     duration_ms: option<int>
 };
 
--- ======================== Full-Text Search Analyzer ========================
 
 DEFINE ANALYZER IF NOT EXISTS escruta_text
     TOKENIZERS blank, class, punct
     FILTERS lowercase, ascii;
 
--- ======================== Users ========================
 
 DEFINE TABLE IF NOT EXISTS users TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS email ON TABLE users TYPE string
@@ -68,7 +64,6 @@ DEFINE FIELD IF NOT EXISTS name ON TABLE users TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE users TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE users TYPE option<datetime>;
 
--- ======================== Folders ========================
 
 DEFINE TABLE IF NOT EXISTS folders TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS user ON TABLE folders TYPE record<users> REFERENCE ON DELETE CASCADE;
@@ -77,7 +72,6 @@ DEFINE FIELD IF NOT EXISTS color ON TABLE folders TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE folders TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE folders TYPE option<datetime>;
 
--- ======================== Notebooks ========================
 
 DEFINE TABLE IF NOT EXISTS notebooks TYPE NORMAL SCHEMAFULL INLINE EDGES 64 INLINE REFERENCES 64;
 DEFINE FIELD IF NOT EXISTS user ON TABLE notebooks TYPE record<users> REFERENCE ON DELETE CASCADE;
@@ -93,7 +87,6 @@ DEFINE FIELD IF NOT EXISTS last_activity_at ON TABLE notebooks TYPE option<datet
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE notebooks TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE notebooks TYPE option<datetime>;
 
--- ======================== Learning Memory & Concept Graph ========================
 
 DEFINE SEQUENCE IF NOT EXISTS concept_order_seq BATCH 100 START 1;
 
@@ -126,7 +119,6 @@ DEFINE FIELD IF NOT EXISTS seq ON TABLE tracks_concept TYPE int DEFAULT sequence
 DEFINE FIELD IF NOT EXISTS last_source ON TABLE tracks_concept TYPE option<signal_source>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE tracks_concept TYPE datetime DEFAULT time::now();
 
--- ======================== Generation Jobs (Native Document Storage) ========================
 
 DEFINE TABLE IF NOT EXISTS generation_jobs TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS notebook ON TABLE generation_jobs TYPE record<notebooks> REFERENCE ON DELETE CASCADE;
@@ -143,7 +135,6 @@ DEFINE FIELD IF NOT EXISTS created_at ON TABLE generation_jobs TYPE option<datet
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE generation_jobs TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS completed_at ON TABLE generation_jobs TYPE option<datetime>;
 
--- ======================== Source Groups, Sources & Chunks ========================
 
 DEFINE TABLE IF NOT EXISTS source_groups TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS notebook ON TABLE source_groups TYPE record<notebooks> REFERENCE ON DELETE CASCADE;
@@ -190,7 +181,6 @@ DEFINE FIELD IF NOT EXISTS created_at ON TABLE source_jobs TYPE option<datetime>
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE source_jobs TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS completed_at ON TABLE source_jobs TYPE option<datetime>;
 
--- ======================== Note Groups & Notes ========================
 
 DEFINE TABLE IF NOT EXISTS note_groups TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS notebook ON TABLE note_groups TYPE record<notebooks> REFERENCE ON DELETE CASCADE;
@@ -207,7 +197,6 @@ DEFINE FIELD IF NOT EXISTS content ON TABLE notes TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE notes TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE notes TYPE option<datetime>;
 
--- ======================== Conversations, Composite-Key Messages & Graph Citations ========================
 
 DEFINE TABLE IF NOT EXISTS conversations TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS notebook ON TABLE conversations TYPE record<notebooks> REFERENCE ON DELETE CASCADE;
@@ -232,21 +221,17 @@ DEFINE FIELD IF NOT EXISTS thinking_steps ON TABLE messages TYPE array<thinking_
 DEFINE FIELD IF NOT EXISTS thinking_duration_ms ON TABLE messages TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE messages TYPE datetime;
 
--- Clean up key-ranged messages whenever a conversation is deleted (direct or cascaded)
 DEFINE EVENT IF NOT EXISTS cascade_delete_messages ON TABLE conversations
     WHEN $event = 'DELETE' THEN {
         DELETE messages WHERE conversation = $before.id;
     };
 
--- Lightweight enforced edge connecting user messages to selected sources
 DEFINE TABLE IF NOT EXISTS scoped_to TYPE RELATION IN messages OUT sources ENFORCED LIGHTWEIGHT;
 
--- Enforced citation edge connecting assistant messages to cited source chunks
 DEFINE TABLE IF NOT EXISTS cited TYPE RELATION IN messages OUT source_chunks ENFORCED SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS source ON TABLE cited TYPE record<sources> REFERENCE ON DELETE CASCADE;
 DEFINE FIELD IF NOT EXISTS rank ON TABLE cited TYPE int;
 
--- ======================== Access Tokens, Auth & Rate Limits ========================
 
 DEFINE TABLE IF NOT EXISTS access_tokens TYPE NORMAL SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS user ON TABLE access_tokens TYPE record<users> REFERENCE ON DELETE CASCADE;
@@ -273,7 +258,6 @@ DEFINE FIELD IF NOT EXISTS expires_at ON TABLE rate_limits TYPE datetime;
 
 COMMIT TRANSACTION;
 
--- ======================== Indexes (outside transaction per SurrealDB 4) ========================
 
 DEFINE INDEX IF NOT EXISTS idx_users_email ON TABLE users FIELDS email UNIQUE;
 DEFINE INDEX IF NOT EXISTS idx_folders_user_created ON TABLE folders FIELDS user, created_at;

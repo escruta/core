@@ -5,8 +5,6 @@ use chrono::{DateTime, Utc};
 use rand::RngExt;
 use uuid::Uuid;
 
-/// Stateless SurrealDB-backed fixed-window rate limiter with inline probabilistic
-/// pruning of expired buckets (zero background timers or detached tasks).
 #[derive(Clone)]
 pub struct RateLimitService {
     db: Db,
@@ -50,8 +48,6 @@ impl RateLimitService {
         let expires_at =
             DateTime::from_timestamp(window_end_secs, 0).unwrap_or_else(Utc::now);
 
-        // Opportunistically prune expired buckets inline ~1% of active requests so
-        // idle SurrealDB Earth instances scale to zero with no background timers.
         let should_prune = rand::rng().random_range(0u32..100) == 0;
         let sql = if should_prune {
             r#"
@@ -87,7 +83,6 @@ impl RateLimitService {
                 }
             }
             Err(e) => {
-                // Never let a transient database error take down authentication or chat.
                 tracing::warn!("Rate limit check failed for bucket {}: {}", bucket, e);
             }
         }

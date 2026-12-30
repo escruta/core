@@ -25,7 +25,6 @@ fn log_verification_code(log_verification_code: bool, email: &str, code: &str) {
     }
 }
 
-/// Sends through the Cloudflare Email Service binding, logging locally if unavailable.
 pub struct WorkerEmailService {
     binding: Option<worker::SendEmail>,
     mail_from: String,

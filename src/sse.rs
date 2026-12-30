@@ -8,9 +8,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
-/// Wire-compatible SSE event emitter matching Spring MVC's `SseEmitter` formatting:
-/// `event:<name>\ndata:<line>\n\n` (no space after `event:` or `data:`),
-/// which the Escruta frontend expects when slicing `line.slice(5)`.
 #[derive(Clone)]
 pub struct SseSender {
     tx: mpsc::UnboundedSender<Bytes>,

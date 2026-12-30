@@ -9,19 +9,14 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
-    /// Returns `true` when vector embeddings are enabled and configured.
     fn is_enabled(&self) -> bool;
 
-    /// Returns the configured embedding model identifier (empty when disabled).
     fn model_name(&self) -> &str;
 
-    /// Returns the configured vector dimensionality (0 when disabled).
     fn dimensions(&self) -> usize;
 
-    /// Generates dense float embeddings for a batch of input strings, preserving input order.
     async fn embed_batch(&self, inputs: &[String]) -> AppResult<Vec<Vec<f32>>>;
 
-    /// Generates a dense float embedding for a single input string.
     async fn embed_one(&self, input: &str) -> AppResult<Vec<f32>> {
         let mut batch = self.embed_batch(&[input.to_string()]).await?;
         batch.pop().ok_or_else(|| {
@@ -32,8 +27,6 @@ pub trait EmbeddingProvider: Send + Sync {
     }
 }
 
-/// No-op embedding provider used when `ESCRUTA_EMBEDDING_MODEL` is unset.
-/// Retrieval gracefully falls back to SurrealDB's BM25 full-text search.
 #[derive(Debug, Clone, Default)]
 pub struct NoopEmbeddingProvider;
 
@@ -58,8 +51,6 @@ impl EmbeddingProvider for NoopEmbeddingProvider {
     }
 }
 
-/// OpenAI-compatible `/v1/embeddings` provider.
-/// Compatible with OpenAI, OpenRouter, Azure OpenAI, LiteLLM, vLLM, Ollama, Fireworks, etc.
 #[derive(Clone)]
 pub struct OpenAiEmbeddingProvider {
     client: reqwest::Client,
@@ -222,8 +213,6 @@ impl OpenAiEmbeddingProvider {
         let resp = match self.send_with_retry(&body).await {
             Ok(r) => r,
             Err(AppError::AiFatal(StatusCode::BAD_REQUEST)) => {
-                // Some OpenAI-compatible servers (e.g. Ollama / older vLLM gateways) reject
-                // optional `dimensions` or `encoding_format` parameters; retry minimally.
                 let minimal_body = self.build_request_body(inputs, false);
                 self.send_with_retry(&minimal_body).await?
             }
@@ -257,8 +246,6 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
     }
 }
 
-/// Builds the configured embedding provider (`OpenAiEmbeddingProvider`).
-/// Fails at startup if `ESCRUTA_EMBEDDING_MODEL` (or its base URL) is not configured.
 pub fn build_embedding_provider(config: &AppConfig) -> anyhow::Result<Arc<dyn EmbeddingProvider>> {
     Ok(Arc::new(OpenAiEmbeddingProvider::new(config)?))
 }

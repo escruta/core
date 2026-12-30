@@ -40,13 +40,8 @@ struct CountRow {
     count: i64,
 }
 
-/// Connects to SurrealDB 4 (including SurrealDB Earth over `wss://` or `https://`,
-/// self-hosted SurrealDB 4 over `ws://`/`http://`, or embedded `mem://` in tests).
-///
-/// Retries transient startup / Earth cold-start `503` responses with exponential backoff.
 pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
     let mut endpoint = config.surreal_endpoint()?;
-    // Workers use SurrealDB's HTTP transport only; map ws(s):// to http(s)://.
     if let Some(rest) = endpoint.strip_prefix("wss://") {
         endpoint = format!("https://{rest}");
     } else if let Some(rest) = endpoint.strip_prefix("ws://") {
@@ -174,12 +169,6 @@ fn is_retryable_error(err: &anyhow::Error) -> bool {
         || msg.contains("failed transaction")
 }
 
-/// Applies embedded SurrealQL migrations atomically and idempotently.
-///
-/// Each migration executes inside a single `BEGIN TRANSACTION ... COMMIT TRANSACTION`
-/// block (the recommended pattern for SurrealDB Earth so schema commits in one durable
-/// round trip) and is recorded in `_migrations`. Retries transient write conflicts when
-/// multiple instances boot against a fresh database simultaneously.
 pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
     let delays_ms = [100u64, 250, 500, 1_000, 1_500, 2_500, 3_500];
 
@@ -242,8 +231,6 @@ pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ensures the SurrealDB 4 vector index (`HNSW` or `DISKANN`) exists on
-/// `source_chunks.embedding` and `kg_entities.embedding` when embeddings are enabled in `config`.
 pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
     if !config.is_embeddings_enabled() {
         return Ok(());
@@ -252,14 +239,6 @@ pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<
         .await
 }
 
-/// Provisions or reconciles the SurrealDB 4 vector indexes (`vec_source_chunks_embedding` and
-/// `vec_kg_entities_embedding`) with explicit index type and dimensionality.
-///
-/// When an existing vector index has a different index type or dimensionality (for example after
-/// changing `ESCRUTA_EMBEDDING_MODEL` / `ESCRUTA_EMBEDDING_DIMENSIONS`), incompatible vectors whose
-/// length differs from `dimensions` are cleared and the index is rebuilt so future writes and
-/// `vector::distance::cosine` queries never fail with dimension mismatches.
-/// Idempotent and retry-safe across concurrent cold starts.
 pub async fn ensure_vector_index_with_params(
     db: &Db,
     index_type: EmbeddingIndexType,
@@ -409,7 +388,6 @@ async fn is_migration_applied(db: &Db, version: &str) -> bool {
     }
 }
 
-/// Checks SurrealDB connectivity and query execution.
 pub async fn health_check(db: &Db) -> bool {
     match db.query("RETURN 1").await {
         Ok(res) => res.check().is_ok(),
@@ -417,17 +395,14 @@ pub async fn health_check(db: &Db) -> bool {
     }
 }
 
-/// Builds a `RecordId` with a UUID string key.
 pub fn rid(table: &'static str, id: Uuid) -> RecordId {
     RecordId::new(table, id.to_string())
 }
 
-/// Builds a `RecordId` with a string key.
 pub fn rid_str(table: &'static str, id: impl Into<String>) -> RecordId {
     RecordId::new(table, id.into())
 }
 
-/// Extracts the key of a `RecordId` as a plain `String` without table prefix.
 pub fn record_id_to_string(id: &RecordId) -> String {
     match &id.key {
         RecordIdKey::String(s) => s.clone(),
@@ -437,7 +412,6 @@ pub fn record_id_to_string(id: &RecordId) -> String {
     }
 }
 
-/// Extracts a `Uuid` from a `RecordId` key.
 pub fn record_id_to_uuid(id: &RecordId) -> anyhow::Result<Uuid> {
     match &id.key {
         RecordIdKey::Uuid(u) => Ok(Uuid::from_bytes(*u.as_bytes())),
@@ -451,7 +425,6 @@ pub fn record_id_to_uuid(id: &RecordId) -> anyhow::Result<Uuid> {
     }
 }
 
-/// Extracts an `i64` from a numeric `RecordId` key.
 pub fn record_id_to_i64(id: &RecordId) -> anyhow::Result<i64> {
     match &id.key {
         RecordIdKey::Number(n) => Ok(*n),
@@ -466,8 +439,6 @@ pub fn record_id_to_i64(id: &RecordId) -> anyhow::Result<i64> {
     }
 }
 
-/// Builds a composite named-array `RecordId` for `messages`:
-/// `messages:[conversations:<conversation_id>, <seq>]`.
 pub fn rid_message(conversation_id: &str, seq: i64) -> RecordId {
     RecordId::new(
         "messages",
@@ -478,8 +449,6 @@ pub fn rid_message(conversation_id: &str, seq: i64) -> RecordId {
     )
 }
 
-/// Builds a composite named-array `RecordId` for `rate_limits`:
-/// `rate_limits:[<bucket>, <key>, <window>]`.
 pub fn rid_rate_limit(bucket: &str, key: &str, window: i64) -> RecordId {
     RecordId::new(
         "rate_limits",
@@ -491,8 +460,6 @@ pub fn rid_rate_limit(bucket: &str, key: &str, window: i64) -> RecordId {
     )
 }
 
-/// Extracts the `seq` (`i64`) component from a composite `messages:[conv, seq]` RecordId
-/// (or falls back to numeric key).
 pub fn extract_message_seq(id: &RecordId) -> anyhow::Result<i64> {
     match &id.key {
         RecordIdKey::Array(arr) => match arr.get(1) {
@@ -512,8 +479,6 @@ pub fn extract_message_seq(id: &RecordId) -> anyhow::Result<i64> {
     }
 }
 
-/// Converts a `serde_json::Value` into a native `surrealdb::types::Value` for
-/// storing structured documents inside `FLEXIBLE` SurrealDB fields.
 pub fn json_to_surreal_value(v: serde_json::Value) -> Value {
     match v {
         serde_json::Value::Null => Value::Null,
@@ -543,7 +508,6 @@ pub fn json_to_surreal_value(v: serde_json::Value) -> Value {
     }
 }
 
-/// Converts a native `surrealdb::types::Value` back into a JSON string for HTTP DTOs.
 pub fn surreal_value_to_json_string(v: Value) -> Option<String> {
     match v {
         Value::None | Value::Null => None,
@@ -551,14 +515,11 @@ pub fn surreal_value_to_json_string(v: Value) -> Option<String> {
     }
 }
 
-/// Reads the count from a `SELECT count() FROM ... GROUP ALL` statement result,
-/// safely returning `0` when no rows matched (empty array).
 pub fn take_count(res: &mut IndexedResults, idx: usize) -> Result<i64, surrealdb::Error> {
     let row: Option<CountRow> = res.take(idx)?;
     Ok(row.map(|r| r.count).unwrap_or(0))
 }
 
-/// Returns `true` when a `surrealdb::Error` represents a unique-index or duplicate-record conflict.
 pub fn is_unique_violation(err: &surrealdb::Error) -> bool {
     if err.is_already_exists() {
         return true;

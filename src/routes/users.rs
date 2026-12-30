@@ -45,7 +45,6 @@ async fn change_name(
         ));
     };
 
-    // Ensure user exists
     let _ = auth.load_user(&state.db).await?;
 
     state

@@ -3,7 +3,6 @@ use serde_json::Value;
 use std::time::Duration;
 use url::Url;
 
-/// Builds a Workers `fetch`-backed HTTP client; callers apply per-request timeouts.
 pub(crate) fn build_http_client(
     user_agent: Option<&str>,
     connect_timeout: Option<Duration>,

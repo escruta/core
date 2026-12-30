@@ -16,7 +16,7 @@
 
 `cf` delegates Rust Worker build/dev to Wrangler (installed as a devDependency); `wrangler.config.ts` provides the custom build command `worker-build --release`.
 
-If you prefer a local SurrealDB 4 instead of SurrealDB Earth, start it with `docker compose up -d` and set `ESCRUTA_DB_URL=http://127.0.0.1:8000` in `.dev.vars`. Docker is only used for the local database — Cloudflare Containers are not used.
+If you prefer a local SurrealDB 4 instead of SurrealDB Earth, start it with `docker compose up -d` and set `ESCRUTA_DB_URL=http://127.0.0.1:8000` in `.dev.vars`.
 
 ## Database migrations
 

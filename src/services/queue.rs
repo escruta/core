@@ -17,8 +17,6 @@ pub struct QueueJobMessage {
     pub job_id: Uuid,
 }
 
-/// Outcome returned by serverless job execution handlers so queue consumers
-/// know whether to ACK (`Ack`) or retry with backoff (`Retry`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobExecutionOutcome {
     Ack,

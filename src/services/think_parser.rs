@@ -1,5 +1,3 @@
-/// Splits inline `<think>...</think>` or `<thought>...</thought>` segments
-/// out of a streaming LLM token sequence across arbitrary chunk boundaries.
 pub struct ThinkTagStreamParser<FT, FA>
 where
     FT: FnMut(&str),
@@ -14,7 +12,7 @@ where
 
 const OPEN_TAGS: &[&[u8]] = &[b"<think>", b"<thought>"];
 const CLOSE_TAGS: &[&[u8]] = &[b"</think>", b"</thought>"];
-const MAX_TAG_LENGTH: usize = 10; // "</thought>".len()
+const MAX_TAG_LENGTH: usize = 10;
 
 impl<FT, FA> ThinkTagStreamParser<FT, FA>
 where
@@ -71,8 +69,6 @@ where
             let holdback = compute_partial_tag_holdback(self.buffer.as_bytes(), target_tags);
             let safe_len = self.buffer.len().saturating_sub(holdback);
             if safe_len > 0 {
-                // `holdback` only counts trailing ASCII bytes matching a tag prefix,
-                // so `safe_len` is always on a valid UTF-8 char boundary.
                 let safe = self.buffer[..safe_len].to_string();
                 self.buffer.drain(..safe_len);
                 self.emit_segment(&safe);

@@ -62,9 +62,6 @@ impl ChunkIndexingService {
             .await?
             .check()?;
 
-        // Insert in bounded per-batch queries so large documents (e.g. 700+ page textbooks
-        // with BM25 fulltext indexing) never exceed SurrealDB's single-transaction timeout
-        // or HTTP RPC payload limits.
         for (batch_idx, batch) in parts.chunks(BATCH_SIZE).enumerate() {
             let base_index = batch_idx * BATCH_SIZE;
             let docs: Vec<DbSourceChunk> = batch
@@ -91,9 +88,6 @@ impl ChunkIndexingService {
         Ok(())
     }
 
-    /// Generates and persists vector embeddings for all chunks of `source_id` that do not
-    /// yet have an embedding produced by the active `embedding.model_name()`.
-    /// Safe to retry idempotently across queue redeliveries.
     pub async fn embed_source_chunks(
         &self,
         source_id: Uuid,

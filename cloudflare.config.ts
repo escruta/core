@@ -4,15 +4,10 @@ export default defineConfig({
   worker: {
     name: "escruta-core",
     compatibilityDate: "2026-12-02",
-    // Path string (not an import) so the config loads before `worker-build` has
-    // generated build/index.js on a clean checkout.
     entrypoint: "./build/index.js",
     observability: {
       enabled: true,
     },
-    // No limits.cpuMs override: Workers Free enforces 10 ms CPU per invocation.
-    // On Workers Paid, set limits: { cpuMs: 300000 } if jobs need more than the
-    // default 30 s CPU.
     triggers: [
       triggers.queue({
         name: "escruta-jobs",

@@ -135,10 +135,6 @@ impl RealtimeService {
         self.publisher.publish(user_id, event_name, value).await;
     }
 
-    /// Issues a short-lived HMAC-SHA256 signed WebSocket connection ticket:
-    /// `<user_id>.<exp_unix_secs>.<hmac_sha256_hex>`.
-    /// Verified at the Cloudflare Worker edge before routing to the user's
-    /// `UserRealtimeHub` Durable Object.
     pub fn issue_ws_ticket(&self, user_id: Uuid) -> WsTicketResponse {
         let exp = Utc::now().timestamp() + self.ticket_ttl_seconds as i64;
         let payload = format!("{user_id}.{exp}");
@@ -150,7 +146,6 @@ impl RealtimeService {
         }
     }
 
-    /// Verifies a signed WebSocket ticket in constant time and returns its `user_id`.
     pub fn verify_ws_ticket(&self, ticket: &str) -> Option<Uuid> {
         verify_ws_ticket_with_secret(&self.ticket_secret, ticket)
     }
@@ -187,7 +182,6 @@ pub fn sign_hmac_hex(secret: &str, payload: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Constant-time comparison of two secret strings using HMAC-SHA256 verification.
 pub fn constant_time_secret_eq(expected: &str, provided: &str) -> bool {
     let key = b"escruta-internal-secret-compare";
     let mut expected_mac =
@@ -225,12 +219,10 @@ mod tests {
         assert_eq!(svc.verify_ws_ticket(&issued.ticket), Some(uid));
         assert_eq!(svc.verify_ws_ticket("invalid.ticket.value"), None);
 
-        // Tampered signature must fail
         let replacement = if issued.ticket.ends_with('0') { '1' } else { '0' };
         let tampered = format!("{}{}", &issued.ticket[..issued.ticket.len() - 1], replacement);
         assert_eq!(svc.verify_ws_ticket(&tampered), None);
 
-        // Expired ticket must fail
         let expired_payload = format!("{uid}.{}", Utc::now().timestamp() - 10);
         let expired_sig = sign_hmac_hex(&cfg.internal_secret, &expired_payload);
         let expired_ticket = format!("{expired_payload}.{expired_sig}");

@@ -106,7 +106,6 @@ where
     }
 }
 
-/// Extracts `Bearer <token>` from `Authorization` header (case-insensitive prefix).
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
@@ -118,7 +117,6 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Verifies notebook ownership and returns 403 Forbidden if not owned by `user_id`.
 pub async fn require_notebook_owner(db: &Db, notebook_id: Uuid, user_id: Uuid) -> AppResult<()> {
     if !is_user_notebook_owner(db, notebook_id, user_id).await? {
         return Err(AppError::Forbidden(Some(
@@ -128,8 +126,6 @@ pub async fn require_notebook_owner(db: &Db, notebook_id: Uuid, user_id: Uuid) -
     Ok(())
 }
 
-/// JSON extractor that turns malformed JSON / deserialization failures into
-/// RFC 7807 `400 Bad Request` ProblemDetail responses.
 pub struct AppJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for AppJson<T>
@@ -147,7 +143,6 @@ where
     }
 }
 
-/// Path extractor that turns invalid UUIDs/integers into `400 Bad Request` ProblemDetail.
 pub struct AppPath<T>(pub T);
 
 impl<S, T> FromRequestParts<S> for AppPath<T>

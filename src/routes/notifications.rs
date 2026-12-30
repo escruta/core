@@ -10,7 +10,6 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/api/notifications/ticket", post(issue_ws_ticket))
 }
 
-/// Issues a short-lived HMAC-SHA256 ticket; the Worker edge routes the socket to `UserRealtimeHub`.
 async fn issue_ws_ticket(
     auth: AuthUser,
     State(state): State<AppState>,

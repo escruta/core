@@ -379,8 +379,6 @@ impl SourceJobService {
         Ok(job_id)
     }
 
-    /// Executes a single queued source job idempotently.
-    /// Invoked by `POST /internal/jobs/source/{jobId}` from the Cloudflare Queue consumer.
     pub async fn process_job(
         &self,
         job_id: Uuid,
@@ -504,8 +502,6 @@ impl SourceJobService {
         }
     }
 
-    /// Marks a non-terminal source job as FAILED when the Queue consumer exhausts
-    /// retries due to Worker/network timeouts or crashes.
     pub async fn fail_job(&self, job_id: Uuid, reason: &str) {
         let res = self
             .db
@@ -995,8 +991,6 @@ impl SourceJobService {
                     .await;
             }
             SourceJobType::EmbedSource | SourceJobType::IndexGraph => {
-                // Background semantic & knowledge-graph indexing enriches an already-READY source
-                // without changing its user-visible lifecycle status.
             }
             SourceJobType::NotebookSummary => {
                 if let Some(nb_id) = job.notebook_id {
@@ -1017,7 +1011,6 @@ impl SourceJobService {
 
     async fn publish_failure(&self, job: &SourceJobRow, job_type: SourceJobType) {
         if matches!(job_type, SourceJobType::EmbedSource | SourceJobType::IndexGraph) {
-            // Source remains READY and searchable via BM25/hybrid even if background enrichment fails.
             return;
         }
         if job_type == SourceJobType::NotebookSummary {

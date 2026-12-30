@@ -6,7 +6,7 @@ use std::str::FromStr;
 const MAX_EXPRESSION_LENGTH: usize = 1000;
 const MAX_RECURSION_DEPTH: usize = 64;
 const MAX_FACTORIAL: i32 = 100;
-const ARITHMETIC_PRECISION: u64 = 34; // IEEE 754 DECIMAL128
+const ARITHMETIC_PRECISION: u64 = 34;
 const TRANSCENDENTAL_PRECISION: u64 = 15;
 
 #[derive(Debug, Clone)]

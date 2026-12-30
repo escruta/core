@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use surrealdb::types::{RecordId, SurrealValue, Value};
 use uuid::Uuid;
 
-// ======================== SurrealDB 4 Wire Records ========================
 
 #[derive(Debug, Clone, SurrealValue)]
 pub struct DbUser {
@@ -44,7 +43,6 @@ pub struct DbNotebook {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// Deserialized from `SELECT * FROM notebooks ... FETCH user`.
 #[derive(Debug, Clone, SurrealValue)]
 pub struct DbNotebookWithUser {
     pub id: RecordId,
@@ -325,7 +323,6 @@ pub struct DbEmailVerification {
     pub expires_at: DateTime<Utc>,
 }
 
-// ======================== Domain Row Models ========================
 
 #[derive(Debug, Clone)]
 pub struct UserRow {
@@ -824,10 +821,8 @@ impl LearningMemoryRow {
     }
 }
 
-/// SurrealDB-persisted opaque access token record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessTokenRecord {
-    /// Hashed token in SurrealDB; raw token only when returned directly from `create_token`.
     pub token: String,
     pub user_id: Uuid,
     pub session_id: String,
@@ -853,7 +848,6 @@ impl TryFrom<DbAccessToken> for AccessTokenRecord {
     }
 }
 
-/// SurrealDB-persisted email OTP record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailAuthCodeRecord {
     pub email: String,
@@ -873,7 +867,6 @@ impl From<DbEmailAuthCode> for EmailAuthCodeRecord {
     }
 }
 
-/// SurrealDB-persisted new-user registration verification token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailVerificationRecord {
     pub token: String,

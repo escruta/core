@@ -226,12 +226,10 @@ impl OpenAiProvider {
                         truncate_log(&err_body, 300)
                     );
 
-                    // Match application.yml: exclude-on-http-codes: 429 (do not retry 429)
                     if status_code == 429 {
                         return Err(AppError::AiRetryable);
                     }
 
-                    // Retry transient 5xx responses
                     if (status_code == 500
                         || status_code == 502
                         || status_code == 503
@@ -278,8 +276,6 @@ impl OpenAiProvider {
         {
             Ok(r) => r,
             Err(AppError::AiFatal(StatusCode::BAD_REQUEST)) if request.json_mode => {
-                // Some OpenAI-compatible providers reject `response_format` or `reasoning_effort`;
-                // fall back gracefully without `response_format`.
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("response_format");
                     obj.remove("reasoning_effort");
@@ -516,8 +512,6 @@ pub fn build_completions_url(base_url: &str) -> String {
     }
 }
 
-/// Calls the AI provider asking for a structured JSON entity matching `schema_hint`
-/// and cleanly strips `<think>...</think>` blocks or markdown code fences before deserializing.
 pub async fn complete_structured<T: DeserializeOwned>(
     ai: &dyn AiProvider,
     system_prompt: Option<&str>,
@@ -554,7 +548,6 @@ pub fn parse_structured_json<T: DeserializeOwned>(raw: &str) -> AppResult<T> {
         return Ok(parsed);
     }
 
-    // Fallback: extract the outermost JSON object `{ ... }`
     if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}'))
         && start < end
             && let Ok(parsed) = serde_json::from_str::<T>(&stripped[start..=end]) {

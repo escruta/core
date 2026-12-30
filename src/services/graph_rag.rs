@@ -120,7 +120,6 @@ pub struct GraphPathsResult {
     pub evidence_docs: Vec<RetrievedDocument>,
 }
 
-// ======================== Extraction DTOs ========================
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -161,7 +160,6 @@ struct ExtractedRelation {
     chunk_index: Option<i32>,
 }
 
-// ======================== SurrealDB Wire Types ========================
 
 #[derive(Debug, Clone, SurrealValue)]
 struct DbKgEntity {
@@ -269,7 +267,6 @@ struct MergedRelation {
     weight: f64,
 }
 
-// ======================== Service ========================
 
 #[derive(Clone)]
 pub struct GraphRagService {
@@ -298,9 +295,6 @@ impl GraphRagService {
         }
     }
 
-    /// Extracts entities and relationships from a source's indexed chunks and merges them
-    /// into the notebook's native SurrealDB 4 Knowledge Graph (`kg_entities`, `mentioned_in`, `related_to`).
-    /// Safe to retry idempotently across queue redeliveries.
     pub async fn index_source_graph(
         &self,
         notebook_id: Uuid,
@@ -360,7 +354,6 @@ impl GraphRagService {
 
         let (merged_entities, merged_relations) = merge_extracted_batches(parsed_windows);
 
-        // Idempotently replace all graph edges originating from this source.
         self.clear_source_edges(notebook_id, source_id).await?;
 
         if merged_entities.is_empty() {
@@ -368,8 +361,6 @@ impl GraphRagService {
             return Ok(GraphIndexStats::default());
         }
 
-        // Load existing entities in this notebook that share normalized names so we can
-        // merge descriptions and aliases cleanly across sources.
         let norm_names: Vec<String> = merged_entities
             .iter()
             .map(|e| e.normalized_name.clone())
@@ -471,7 +462,6 @@ impl GraphRagService {
                         new_id
                     }
                     Err(err) if is_unique_violation(&err) => {
-                        // Concurrent source job created the same entity in this notebook; look it up.
                         let mut lookup = self
                             .db
                             .query(
@@ -494,7 +484,6 @@ impl GraphRagService {
             entity_rids.insert(entity.normalized_name.clone(), record_id);
         }
 
-        // Build `mentioned_in` edges (kg_entities -> mentioned_in -> source_chunks)
         let mut mention_edges: Vec<MentionEdgeInput> = Vec::new();
         let mut seen_mentions: HashSet<(String, i32)> = HashSet::new();
         let fallback_chunk_idx = selected_chunks[0].chunk_index;
@@ -545,7 +534,6 @@ impl GraphRagService {
                 .check()?;
         }
 
-        // Build `related_to` edges (kg_entities -> related_to -> kg_entities)
         let mut relation_edges: Vec<RelationEdgeInput> = Vec::new();
         for rel in &merged_relations {
             let (Some(from_rid), Some(to_rid)) = (
@@ -596,7 +584,6 @@ impl GraphRagService {
                 .check()?;
         }
 
-        // Refresh accurate `mention_count` on touched entities and remove any orphaned nodes.
         let touched_rids: Vec<RecordId> = entity_rids.values().cloned().collect();
         for batch in touched_rids.chunks(EDGE_BATCH_SIZE) {
             self.db
@@ -614,7 +601,6 @@ impl GraphRagService {
         }
         let _ = self.cleanup_orphaned_entities(notebook_id).await;
 
-        // Embed newly created/updated entities when vector embeddings are enabled.
         let entities_embedded = if self.embedding.is_enabled() && !entities_for_embedding.is_empty() {
             match self.embed_entities(&entities_for_embedding).await {
                 Ok(n) => n,
@@ -639,9 +625,6 @@ impl GraphRagService {
         })
     }
 
-    /// Removes all `kg_entities` in `notebook_id` that no longer have any `mentioned_in` edges
-    /// (for example after a source is deleted or re-indexed) and refreshes `mention_count`
-    /// on the remaining entities.
     pub async fn cleanup_orphaned_entities(&self, notebook_id: Uuid) -> AppResult<usize> {
         let nb_rid = rid("notebooks", notebook_id);
         let mut res = self
@@ -667,9 +650,6 @@ impl GraphRagService {
         Ok(deleted.len())
     }
 
-    /// Searches the notebook's knowledge graph for entities relevant to `query` (or top hub
-    /// entities when `query` is empty), returning matched entities, 1-hop relationships, and
-    /// grounded evidence chunks scoped to `selected_source_ids`.
     pub async fn search_graph(
         &self,
         notebook_id: Uuid,
@@ -728,8 +708,6 @@ impl GraphRagService {
         })
     }
 
-    /// Explores the 1-hop or 2-hop neighborhood around a specific entity (by name, alias, or UUID)
-    /// across all scoped sources in the notebook.
     pub async fn explore_entity(
         &self,
         notebook_id: Uuid,
@@ -830,8 +808,6 @@ impl GraphRagService {
         })
     }
 
-    /// Finds shortest multi-hop paths (up to `max_hops`, 1..=4) connecting two entities
-    /// across the notebook's knowledge graph, along with grounded supporting passages.
     pub async fn find_entity_paths(
         &self,
         notebook_id: Uuid,
@@ -926,7 +902,6 @@ impl GraphRagService {
         })
     }
 
-    // ======================== Internal Helpers ========================
 
     async fn clear_source_edges(&self, notebook_id: Uuid, source_id: Uuid) -> AppResult<()> {
         self.db
@@ -1035,7 +1010,6 @@ impl GraphRagService {
             return Ok(None);
         }
 
-        // 1. Direct UUID lookup
         if let Ok(uuid) = Uuid::parse_str(trimmed) {
             let mut res = self
                 .db
@@ -1061,7 +1035,6 @@ impl GraphRagService {
             }
         }
 
-        // 2. Exact normalized_name lookup
         let norm = normalize_entity_key(trimmed);
         let mut res = self
             .db
@@ -1085,8 +1058,6 @@ impl GraphRagService {
             return Ok(visible.into_iter().next().map(GraphEntityInfo::from));
         }
 
-        // 3. Lexical alias / name / token fallback (avoid unconstrained vector nearest-neighbor
-        // drift when resolving an explicit entity name or alias).
         let lexical = self.fallback_entity_search(notebook_id, trimmed, 10).await?;
         let visible = self
             .filter_entities_in_scope(notebook_id, selected_source_ids, lexical)
@@ -1138,7 +1109,6 @@ impl GraphRagService {
     ) -> AppResult<Vec<GraphEntityInfo>> {
         let candidate_limit = (limit * 4).clamp(16, 80);
 
-        // 1. Try hybrid vector + BM25 + RRF when embeddings are enabled
         if self.embedding.is_enabled() {
             match self.embedding.embed_one(query).await {
                 Ok(qvec) => {
@@ -1173,7 +1143,6 @@ impl GraphRagService {
             }
         }
 
-        // 2. BM25 fulltext search on entity name + description
         let ft_rows = match self
             .fulltext_entity_search(notebook_id, query, candidate_limit)
             .await
@@ -1195,7 +1164,6 @@ impl GraphRagService {
                 .collect());
         }
 
-        // 3. Substring / alias / token scan fallback
         let fallback_rows = self
             .fallback_entity_search(notebook_id, query, candidate_limit)
             .await?;
@@ -1695,7 +1663,6 @@ impl GraphRagService {
     }
 }
 
-// ======================== Pure Graph / Normalization Helpers ========================
 
 fn select_uniform_chunks(chunks: &[SourceChunkRow], max_chunks: usize) -> Vec<SourceChunkRow> {
     if max_chunks == 0 || chunks.len() <= max_chunks {
@@ -1862,9 +1829,6 @@ fn merge_extracted_batches(
     (entity_list, relation_list)
 }
 
-/// Finds up to `max_paths` shortest simple paths between `start_id` and `goal_id`
-/// using BFS over an undirected view of the directed `related_to` edges (preserving
-/// each edge's true `from_name -> relation_type -> to_name` direction in the result).
 fn bfs_shortest_paths(
     edges: &[GraphRelationInfo],
     start_id: &str,
@@ -2076,7 +2040,6 @@ mod tests {
                     description: "Entangled photons violate Bell inequalities.".to_string(),
                     chunk_index: Some(1),
                 },
-                // Self-loop should be dropped
                 ExtractedRelation {
                     source: "Quantum Entanglement".to_string(),
                     target: "QE".to_string(),

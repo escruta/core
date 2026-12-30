@@ -133,14 +133,10 @@ impl fmt::Display for SourceStatus {
     }
 }
 
-/// Note: In JSON, `SourceType` serializes using its display string (`"Website"`,
-/// `"File"`, `"Text"`), matching Jackson `@JsonValue`, whereas in SurrealDB it is stored as
-/// `'WEBSITE'`, `'FILE'`, `'TEXT'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceType {
     #[serde(rename = "Website", alias = "WEBSITE")]
     Website,
-    /// Retained so historical `FILE` source rows remain readable.
     #[serde(rename = "File", alias = "FILE")]
     File,
     #[serde(rename = "Text", alias = "TEXT")]
@@ -176,7 +172,6 @@ impl SourceType {
 
 impl fmt::Display for SourceType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Matches Java enum .toString() used in agent prompts (WEBSITE, FILE, TEXT)
         f.write_str(self.as_db_str())
     }
 }

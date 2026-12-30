@@ -455,7 +455,6 @@ impl ChatMessageService {
     }
 
     async fn find_all_ordered(&self, conversation_id: &str) -> AppResult<Vec<ChatMessageRow>> {
-        // KeyRangeScan over named array record ID `[conversation, seq]`
         let mut res = self
             .db
             .query(

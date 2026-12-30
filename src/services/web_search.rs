@@ -60,8 +60,6 @@ pub trait WebSearchService: Send + Sync {
     ) -> AppResult<Vec<WebSearchResult>>;
 }
 
-/// Builds the TinyFish web search service. Returns `None` when web search is disabled or
-/// the API key is missing, so the agent simply omits web tools.
 pub fn build_web_search_service(config: &AppConfig) -> Option<Arc<dyn WebSearchService>> {
     if !config.web_search_enabled {
         return None;

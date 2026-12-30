@@ -32,7 +32,6 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-// ======================== Test Doubles ========================
 
 #[derive(Default)]
 struct MockEmailSender {
@@ -351,7 +350,6 @@ impl JobQueue for RecordingJobQueue {
     }
 }
 
-// ======================== Test Harness ========================
 
 struct TestEnv {
     app: Router,
@@ -423,7 +421,6 @@ async fn setup_test_env_inner(
         .unwrap_or_else(|| default_url.to_string());
     config.db_namespace = std::env::var("ESCRUTA_TEST_DB_NAMESPACE")
         .unwrap_or_else(|_| "test".to_string());
-    // Isolate every test in its own database so tests run in parallel cleanly.
     config.db_database = std::env::var("ESCRUTA_TEST_DB_DATABASE")
         .unwrap_or_else(|_| format!("escruta_test_{}", Uuid::new_v4().simple()));
     config.db_user =
@@ -586,13 +583,11 @@ async fn register_user(env: &TestEnv, name: &str) -> (String, String) {
     (email, token)
 }
 
-// ======================== Integration Tests ========================
 
 #[tokio::test]
 async fn user_journey_auth_sessions_and_chat_branching() {
     let env = setup_test_env().await;
 
-    // 0. Public endpoints
     let (status, body) = send_json(&env.app, Method::GET, "/", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Hello, from the Escruta backend"));
@@ -601,7 +596,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("UP"));
 
-    // Invalid email rejected with 400 ProblemDetail
     let (status, _) = send_json(
         &env.app,
         Method::POST,
@@ -612,10 +606,8 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 1. Register user
     let (user_email, token) = register_user(&env, "Integration Test User").await;
 
-    // 2. Introspect token
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -640,11 +632,9 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["active"], false);
 
-    // 3. Protected endpoint without token fails with 401
     let (status, _) = send_json(&env.app, Method::GET, "/users/me", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 4. Get profile & change name
     let (status, body) = send_json(&env.app, Method::GET, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let me: Value = serde_json::from_str(&body).unwrap();
@@ -665,7 +655,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["name"], "Updated Name");
 
-    // 5. Login existing user + wrong code fails
     let (status, _) = send_json(
         &env.app,
         Method::POST,
@@ -709,7 +698,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 6. List sessions & revoke other sessions
     let (status, body) = send_json(&env.app, Method::GET, "/sessions", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let sessions: Vec<Value> = serde_json::from_str(&body).unwrap();
@@ -723,7 +711,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_str::<Vec<Value>>(&body).unwrap().len(), 1);
 
-    // 7. Create notebook
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -738,7 +725,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
         .unwrap()
         .to_string();
 
-    // 8. Sync chat
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: "Respuesta de prueba".to_string(),
@@ -759,7 +745,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
         "Respuesta de prueba"
     );
 
-    // 9. Stream chat with reasoning + answer & verify Spring-exact SSE format
     env.ai.clear();
     env.ai.push_stream(vec![
         AiStreamChunk::Reasoning("Analizando las fuentes...".to_string()),
@@ -778,7 +763,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert!(sse_body.contains("event:step\ndata:"));
     assert!(sse_body.contains("event:thought\ndata:"));
     assert!(sse_body.contains("Analizando las fuentes..."));
-    // Verify NO leading space after `data:` for tokens!
     assert!(sse_body.contains("event:token\ndata:Respuesta final\n\n"));
 
     let conv_id = extract_conversation_id_from_sse(&sse_body);
@@ -804,7 +788,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
         "Respuesta final"
     );
 
-    // 10. Branching: Turn 1, Turn 2, Regenerate, Select version, Edit root message
     env.ai.clear();
     env.ai.push_stream(vec![
         AiStreamChunk::Content("Primera respuesta".to_string()),
@@ -850,7 +833,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     let first_user_id = conv["messages"][0]["id"].as_i64().unwrap();
     let second_assistant_id = conv["messages"][3]["id"].as_i64().unwrap();
 
-    // Regenerate second assistant response
     env.ai.push_stream(vec![
         AiStreamChunk::Content("Segunda respuesta regenerada".to_string()),
         AiStreamChunk::Done,
@@ -885,7 +867,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     );
     let regen_assistant_id = after_regen["messages"][3]["id"].as_i64().unwrap();
 
-    // Select original version and back
     let (status, body) = send_json(
         &env.app,
         Method::PATCH,
@@ -914,7 +895,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
         "Segunda respuesta regenerada"
     );
 
-    // Edit first user message
     env.ai.push_stream(vec![
         AiStreamChunk::Content("Respuesta tras editar".to_string()),
         AiStreamChunk::Done,
@@ -944,7 +924,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert_eq!(after_edit["messages"][0]["siblingIds"].as_array().unwrap().len(), 2);
     let assistant_after_edit_id = after_edit["messages"][1]["id"].as_i64().unwrap();
 
-    // Selecting original root message restores 4-message branch
     let (status, body) = send_json(
         &env.app,
         Method::PATCH,
@@ -958,7 +937,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     assert_eq!(restored["messages"].as_array().unwrap().len(), 4);
     assert_eq!(restored["messages"][3]["content"], "Segunda respuesta regenerada");
 
-    // Editing assistant message returns 400
     let (status, _) = send_json(
         &env.app,
         Method::PUT,
@@ -969,7 +947,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Regenerating non-existent message returns 404
     let (status, _) = send_json(
         &env.app,
         Method::POST,
@@ -980,7 +957,6 @@ async fn user_journey_auth_sessions_and_chat_branching() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Logout invalidates token
     let (status, _) = send_json(&env.app, Method::POST, "/logout", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = send_json(&env.app, Method::GET, "/users/me", Some(&token), None).await;
@@ -993,7 +969,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
     let (_, token_a) = register_user(&env, "Owner A").await;
     let (_, token_b) = register_user(&env, "Intruder B").await;
 
-    // Create notebook & folder
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1022,7 +997,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
         .unwrap()
         .to_string();
 
-    // User B is forbidden from User A's notebook endpoints
     for uri in [
         format!("/notebooks/{nb_id}"),
         format!("/notebooks/{nb_id}/sources"),
@@ -1034,7 +1008,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
         assert_eq!(status, StatusCode::FORBIDDEN, "expected 403 on {uri}");
     }
 
-    // Create note group, add note, delete group -> note survives with groupId: null
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1089,7 +1062,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
     assert_eq!(status, StatusCode::OK);
     assert!(serde_json::from_str::<Value>(&body).unwrap()["groupId"].is_null());
 
-    // Create a text source and wait for async extract/chunk indexing to finish
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1106,7 +1078,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
     assert_eq!(source_json["type"], "Text");
     let source_id = source_json["id"].as_str().unwrap().to_string();
 
-    // Poll until source becomes READY
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let (_, sbody) = send_json(
@@ -1127,7 +1098,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Verify YouTube URLs are rejected
     let (status, _) = send_json(
         &env.app,
         Method::POST,
@@ -1138,7 +1108,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Create Website URL source and verify JSON type is "Website"
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1153,7 +1122,6 @@ async fn agentic_tool_calls_and_ownership_and_groups() {
         "Website"
     );
 
-    // Exercise multi-round agentic tool calling in /chat (searchExactMatch + calculate)
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: String::new(),
@@ -1233,7 +1201,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
         .to_string();
     let nb_id = Uuid::parse_str(&nb_id_str).unwrap();
 
-    // 1. Learning memory starts empty without creating DB row
     let (status, body) = send_json(
         &env.app,
         Method::GET,
@@ -1247,7 +1214,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert_eq!(mem["enabled"], true);
     assert_eq!(mem["proficiencyLevel"], "AUTO");
 
-    // 2. Update learning memory (dedupes & moves conflicting concepts)
     let (status, body) = send_json(
         &env.app,
         Method::PUT,
@@ -1269,7 +1235,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert_eq!(updated["masteredConcepts"], json!(["Vector spaces"]));
     assert_eq!(updated["strugglingConcepts"], json!(["Eigenvalues"]));
 
-    // 3. Record quiz signal moving concept from struggling -> mastered
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1292,7 +1257,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
         json!(["Vector spaces", "Eigenvalues"])
     );
 
-    // 4. Rejects tool generation when no ready sources
     let (status, _) = send_json(
         &env.app,
         Method::POST,
@@ -1303,7 +1267,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Add a ready text source
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1338,7 +1301,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // 5. Generate Flashcards, StudyGuide (filtered sections), MindMap (depth trimmed), Questionnaire (filtered types)
     env.ai.clear();
 
     let deck = FlashcardsResponse {
@@ -1398,7 +1360,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert_eq!(j1["title"], "DNA Replication Basics");
     assert_eq!(j1["options"]["itemCount"], 8);
 
-    // Check learning memory was injected into tool prompt
     let prompts = env.ai.take_prompts();
     let combined_prompt = prompts[0]
         .messages
@@ -1409,7 +1370,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert!(combined_prompt.contains("LEARNER MEMORY CONTEXT"));
     assert!(combined_prompt.contains("Master DNA replication"));
 
-    // Mind map with maxDepth=2 trims level-3 nodes
     let deep_map = MindMapResponse {
         central: "Consensus".to_string(),
         description: Some("Distributed agreement".to_string()),
@@ -1466,7 +1426,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
         serde_json::from_str(map_job["result"].as_str().unwrap()).unwrap();
     assert!(saved_map.branches[0].children[0].children.is_empty());
 
-    // Questionnaire filters disallowed question types
     let quiz = QuestionnaireResponse {
         title: "Bio Quiz".to_string(),
         questions: vec![
@@ -1527,7 +1486,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert_eq!(saved_quiz.questions.len(), 1);
     assert_eq!(saved_quiz.questions[0].question_type, "multiple_choice");
 
-    // Rename & delete job
     let (status, body) = send_json(
         &env.app,
         Method::PATCH,
@@ -1549,7 +1507,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // Reset learning memory
     let (status, body) = send_json(
         &env.app,
         Method::DELETE,
@@ -1563,7 +1520,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert_eq!(reset["masteredConcepts"], json!([]));
     assert_eq!(reset["stats"]["quizQuestionsAnswered"], 0);
 
-    // Verify GenerationOptions clamping directly
     let s1 = Uuid::new_v4();
     let s2 = Uuid::new_v4();
     let opts = GenerationOptions::normalize_for(
@@ -1582,7 +1538,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     assert_eq!(opts.source_count, Some(1));
     assert_eq!(opts.selected_source_ids, Some(vec![s1]));
 
-    // Ensure StudyGuideResponse deserializes cleanly
     let sg_json = json!({
         "title": "Guide",
         "overview": "Overview",
@@ -1594,7 +1549,6 @@ async fn tools_generation_and_learning_memory_full_lifecycle() {
     let sg: StudyGuideResponse = serde_json::from_value(sg_json).unwrap();
     assert_eq!(sg.key_concepts.len(), 1);
 
-    // Suppress unused extractor warning
     let _ = &env.extractor;
     let _ = &env.state;
 }
@@ -1604,7 +1558,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     let env = setup_test_env().await;
     let (_, token) = register_user(&env, "Full Coverage User").await;
 
-    // 1. Actuator endpoints
     let (status, body) = send_json(&env.app, Method::GET, "/actuator/health/liveness", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("UP"));
@@ -1619,7 +1572,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     assert!(body.contains("Escruta Core"));
     assert!(body.contains("serverless"));
 
-    // 2. Notebooks pagination, search, sort, update, delete
     let (_, b1) = send_json(
         &env.app,
         Method::POST,
@@ -1681,7 +1633,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 3. Create text source and wait for background extraction
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -1716,7 +1667,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Source summary generation -> GET -> DELETE
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: "**Quantum entanglement** links particles across space.".to_string(),
@@ -1765,7 +1715,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // Notebook summary generation -> GET -> DELETE
     env.ai.push_complete(AiCompletionResponse {
         content: json!({
             "summary": "Core overview of quantum mechanics.",
@@ -1815,7 +1764,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // Example questions
     env.ai.push_complete(AiCompletionResponse {
         content: json!({
             "questions": ["How does entanglement work?", "Why does Bell's theorem matter?", "What links distant particles?"]
@@ -1841,7 +1789,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
         3
     );
 
-    // 4. Conversations list, rename, mark seen, delete
     env.ai.push_complete(AiCompletionResponse {
         content: "Chat answer".to_string(),
         reasoning_content: None,
@@ -1902,7 +1849,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // 5. Tools latest returns empty 200 OK when none exist
     let (status, body) = send_json(
         &env.app,
         Method::GET,
@@ -1914,12 +1860,10 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
 
-    // 6. Re-running migrations on an already-migrated DB is idempotent
     db::run_migrations(&env.state.db)
         .await
         .expect("run_migrations must be idempotent");
 
-    // 7. Delete user account cascades and invalidates token
     let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
@@ -1931,7 +1875,6 @@ async fn remaining_endpoints_sources_summaries_conversations_sse_and_recovery() 
 async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     let env = setup_test_env_with_rate_limit(true).await;
 
-    // 1. SurrealDB-backed fixed-window rate limiting enforces 429 on 3rd auth request (limit = 2)
     let rl_email = format!("ratelimit-{}@example.com", Uuid::new_v4());
     for expected in [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
         let (status, _) = send_json(
@@ -1945,7 +1888,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
         assert_eq!(status, expected);
     }
 
-    // 2. Register user, create folder + notebook + source_group + text source
     let (_, token) = register_user(&env, "SurrealDB 4 Tester").await;
 
     let (status, fbody) = send_json(
@@ -1977,7 +1919,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
         .to_string();
     let nb_uuid = Uuid::parse_str(&nb_id).unwrap();
 
-    // Deleting folder unsets notebook.folder via REFERENCE ON DELETE UNSET
     let (status, _) = send_json(
         &env.app,
         Method::DELETE,
@@ -1994,7 +1935,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     let nbs: Vec<Value> = serde_json::from_str(&list_body).unwrap();
     assert!(nbs[0]["folderId"].is_null());
 
-    // Create source group, attach source, delete source group -> source survives with groupId: null
     let (status, sg_body) = send_json(
         &env.app,
         Method::POST,
@@ -2065,7 +2005,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     assert_eq!(status, StatusCode::OK);
     assert!(serde_json::from_str::<Value>(&s_after).unwrap()["groupId"].is_null());
 
-    // 3. SurrealDB 4 BM25 FULLTEXT search (@1,OR@) finds matching chunks
     let hits = env
         .state
         .retrieval
@@ -2074,7 +2013,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].text.contains("SurrealDB Earth"));
 
-    // 4. WebSocket realtime ticket issuance & HMAC-SHA256 verification
     let (status, _) = send_json(
         &env.app,
         Method::POST,
@@ -2107,7 +2045,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     let me_uid = Uuid::parse_str(serde_json::from_str::<Value>(&me_body).unwrap()["id"].as_str().unwrap()).unwrap();
     assert_eq!(verified_uid, me_uid);
 
-    // Verify realtime events were published during source extraction
     let published = env.realtime.events();
     assert!(
         published
@@ -2116,7 +2053,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
         "expected source.updated READY event to be published via RealtimePublisher"
     );
 
-    // 5. DB-backed example questions cache (survives stateless invocations & evicts on source change)
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: json!({
@@ -2137,7 +2073,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(env.ai.take_prompts().len(), 1);
 
-    // Second call hits SurrealDB cache without invoking AI
     let (status, eq2) = send_json(
         &env.app,
         Method::GET,
@@ -2150,7 +2085,6 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     assert_eq!(eq1, eq2);
     assert!(env.ai.take_prompts().is_empty());
 
-    // 6. Diamond cascade delete on user removes notebook, sources, chunks, and tokens cleanly
     let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
@@ -2186,7 +2120,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         .unwrap()
         .to_string();
 
-    // 1. Text source enqueues a Source job (does NOT run inline)
     let (status, src_body) = send_json(
         &env.app,
         Method::POST,
@@ -2222,7 +2155,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         "PENDING"
     );
 
-    // 2. Internal job endpoint rejects missing or wrong secret with 401
     let unauth_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{extract_job_id}"))
@@ -2244,7 +2176,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         StatusCode::UNAUTHORIZED
     );
 
-    // 3. Valid internal worker invocation processes job and sets source READY
     let valid_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{extract_job_id}"))
@@ -2268,7 +2199,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         "READY"
     );
 
-    // 4. Retryable AI error on attempt 1/3 returns 503 and keeps job PENDING; attempt 3/3 marks FAILED and returns 200 ACK
     let (status, gen_body) = send_json(
         &env.app,
         Method::POST,
@@ -2287,7 +2217,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
     assert_eq!(tool_msgs.len(), 1);
     assert_eq!(tool_msgs[0].kind, QueueJobKind::Tool);
 
-    // Attempt 1/3 hits 429 retryable AI error -> 503 Service Unavailable (Queue retries)
     env.ai.clear();
     env.ai.push_error(AppError::AiRetryable);
     let retry_req = Request::builder()
@@ -2316,7 +2245,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         "PENDING"
     );
 
-    // Attempt 3/3 (final attempt) hits retryable error -> marks FAILED and returns 200 ACK
     env.ai.push_error(AppError::AiRetryable);
     let final_req = Request::builder()
         .method(Method::POST)
@@ -2344,8 +2272,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         "FAILED"
     );
 
-    // 5. Large responses (> 1KB) must not be gzip-encoded by the Worker even when
-    // workerd injects `Accept-Encoding: br, gzip` on internal subrequests.
     let large_content = "Linear algebra fundamentals and vector spaces. ".repeat(60);
     let (status, large_src_body) = send_json(
         &env.app,
@@ -2364,7 +2290,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
     assert_eq!(large_msgs.len(), 1);
     let large_job_id = large_msgs[0].job_id;
 
-    // Simulate a crashed attempt 1 leaving the job in PROCESSING; attempt 2 must reclaim & finish it.
     env.state
         .db
         .query("UPDATE $id SET status = 'PROCESSING', updated_at = time::now() RETURN NONE")
@@ -2374,7 +2299,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         .check()
         .unwrap();
 
-    // A duplicate attempt 1 while PROCESSING must return 503 Retry instead of silently ACK-ing.
     let dup_attempt1 = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{large_job_id}"))
@@ -2388,7 +2312,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    // Queue retry (attempt 2) reclaims PROCESSING job and completes it.
     let reclaim_attempt2 = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{large_job_id}"))
@@ -2428,7 +2351,6 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
     assert_eq!(large_json["status"], "READY");
     assert!(large_json["content"].as_str().unwrap().len() > 2000);
 
-    // 6. Final-attempt failure callback marks stuck source job & source FAILED.
     let (status, fail_src_body) = send_json(
         &env.app,
         Method::POST,
@@ -2478,7 +2400,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         setup_test_env_with_embeddings(mock_embed.clone(), EmbeddingIndexType::Hnsw, false).await;
     let (_, token) = register_user(&env, "Hybrid Search Tester").await;
 
-    // 1. Create two notebooks to verify strict notebook isolation alongside vector search
     let (_, nb1_body) = send_json(
         &env.app,
         Method::POST,
@@ -2506,7 +2427,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         .unwrap()
         .to_string();
 
-    // 2. Create two English sources in nb1 and one in nb2
     let (st, s1_body) = send_json(
         &env.app,
         Method::POST,
@@ -2548,7 +2468,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // 3. Process EXTRACT jobs -> each transitions source to READY and enqueues EMBED_SOURCE
     let extract_jobs = env.queue.take_messages();
     assert_eq!(extract_jobs.len(), 3);
     for msg in extract_jobs {
@@ -2567,7 +2486,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         );
     }
 
-    // Source is already READY and searchable via BM25 even BEFORE embeddings finish
     let pre_embed_hits = env
         .state
         .retrieval
@@ -2576,7 +2494,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
     assert_eq!(pre_embed_hits.len(), 1);
     assert_eq!(pre_embed_hits[0].source_id, s2_id.to_string());
 
-    // 4. Process the automatically enqueued EMBED_SOURCE jobs
     let embed_jobs = env.queue.take_messages();
     assert_eq!(
         embed_jobs.len(),
@@ -2598,7 +2515,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         );
     }
 
-    // Idempotency: re-running embed_source_chunks skips already-embedded chunks
     let calls_before = mock_embed.call_count();
     let reembedded = env
         .state
@@ -2609,8 +2525,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
     assert_eq!(reembedded, 0);
     assert_eq!(mock_embed.call_count(), calls_before);
 
-    // 5. Cross-language pure semantic retrieval via SurrealDB 4 native search::rrf:
-    // Spanish query has ZERO lexical overlap with the English photon chunk!
     let semantic_hits = env
         .state
         .retrieval
@@ -2622,14 +2536,12 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         s1_id.to_string(),
         "vector half of native SurrealDB RRF must rank the semantically matching photon chunk first"
     );
-    // Strict notebook isolation: nb2's photon paper must never leak into nb1
     assert!(
         semantic_hits
             .iter()
             .all(|doc| doc.notebook_id == nb1_id)
     );
 
-    // 6. Scoped hybrid search respects selected_source_ids
     let scoped_hits = env
         .state
         .retrieval
@@ -2638,8 +2550,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
     assert_eq!(scoped_hits.len(), 1);
     assert_eq!(scoped_hits[0].source_id, s2_id.to_string());
 
-    // 7. Graceful degradation: if embedding provider fails transiently on query,
-    // retrieval falls back to BM25 instead of failing
     mock_embed.set_fail(true);
     let fallback_hits = env
         .state
@@ -2649,7 +2559,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
     assert_eq!(fallback_hits.len(), 1);
     assert_eq!(fallback_hits[0].source_id, s1_id.to_string());
 
-    // 8. If a background EMBED_SOURCE job fails permanently, the source stays READY (not FAILED)
     let embed_fail_job_id = env
         .state
         .source_jobs
@@ -2657,7 +2566,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         .await
         .unwrap();
     let _ = env.queue.take_messages();
-    // Clear embedding on s1 so the job actually invokes the failing provider
     env.state
         .db
         .query("UPDATE source_chunks SET embedding = NONE WHERE source = $src RETURN NONE")
@@ -2667,7 +2575,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         .check()
         .unwrap();
 
-    // Attempt 1/2 returns 503 Retry on 429 AiRetryable
     let retry_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{embed_fail_job_id}"))
@@ -2681,7 +2588,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    // Final attempt 2/2 marks EMBED_SOURCE job FAILED (200 ACK) while source stays READY
     let final_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/internal/jobs/source/{embed_fail_job_id}"))
@@ -2709,7 +2615,6 @@ async fn surrealdb4_native_hybrid_search_embeddings_rrf_and_fallback() {
         "failed background EMBED_SOURCE job must never downgrade a READY source to FAILED"
     );
 
-    // 9. Verify DISKANN index provisioning also works cleanly on SurrealDB 4
     let diskann_env = setup_test_env_with_embeddings(
         Arc::new(MockEmbeddingProvider::new("mock-diskann")),
         EmbeddingIndexType::DiskAnn,
@@ -2761,7 +2666,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
     let env = setup_test_env().await;
     let (_, token) = register_user(&env, "Graph Native Tester").await;
 
-    // 1. Create notebook & text source
     let (_, nb_body) = send_json(
         &env.app,
         Method::POST,
@@ -2810,7 +2714,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    // Verify MATERIALIZE INTO notebooks.ready_sources automatically contains the READY source
     let mut mat_res = env
         .state
         .db
@@ -2827,7 +2730,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
         escruta_core::db::rid("sources", src_uuid)
     );
 
-    // 2. Chat with selectedSourceIds and a search tool call -> verify scoped_to, cited edges, and composite IDs
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: String::new(),
@@ -2864,7 +2766,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
         .unwrap()
         .to_string();
 
-    // Verify graph traversal: user message ->scoped_to->sources, assistant message ->cited->source_chunks
     let mut graph_res = env
         .state
         .db
@@ -2892,7 +2793,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
     assert_eq!(seqs.len(), 2);
     assert!(seqs[0] < seqs[1]);
 
-    // 3. Verify generation_jobs stores result & options as native SurrealDB objects (queryable subfields!)
     let deck = FlashcardsResponse {
         title: "SurrealDB 4 Native".to_string(),
         flashcards: vec![Flashcard {
@@ -2934,7 +2834,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
     let first_front: Option<String> = job_field_res.take(0).unwrap();
     assert_eq!(first_front.as_deref(), Some("What is MATERIALIZE INTO?"));
 
-    // 4. Verify learning memory concept graph (tracks_concept -> concepts)
     let (status, _) = send_json(
         &env.app,
         Method::PUT,
@@ -2965,7 +2864,6 @@ async fn surrealdb4_native_graph_materialized_and_composite_ids() {
     let mastered_names: Vec<String> = concept_res.take(0).unwrap();
     assert_eq!(mastered_names, vec!["Graph Edges".to_string()]);
 
-    // 5. Delete user -> verify cascade_delete_messages and graph/concept cleanup
     let (status, _) = send_json(&env.app, Method::DELETE, "/users/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
@@ -3004,13 +2902,11 @@ async fn web_search_endpoint_and_agent_toggle_work() {
     env.state.web_search = Some(search.clone());
     env.app = build_router(env.state.clone());
 
-    // Authentication is required.
     let (status, _) = send_json(&env.app, Method::GET, "/web-search?query=rust", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (_, token) = register_user(&env, "Web Search Tester").await;
 
-    // Empty queries are rejected before calling the provider.
     let (status, _) = send_json(
         &env.app,
         Method::GET,
@@ -3022,7 +2918,6 @@ async fn web_search_endpoint_and_agent_toggle_work() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(search.calls.lock().is_empty());
 
-    // Returns provider results in camelCase DTO shape and clamps to configured maximum.
     let (status, body) = send_json(
         &env.app,
         Method::GET,
@@ -3063,7 +2958,6 @@ async fn web_search_endpoint_and_agent_toggle_work() {
         10
     );
 
-    // Create a notebook to verify the per-request agent web search toggle.
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -3126,7 +3020,6 @@ async fn web_search_endpoint_and_agent_toggle_work() {
     assert!(tool_names.contains(&"webSearch"));
     assert!(tool_names.contains(&"fetchUrl"));
 
-    // Plain HTTP search-result URLs are accepted and trimmed when added as sources.
     let (status, body) = send_json(
         &env.app,
         Method::POST,
@@ -3141,7 +3034,6 @@ async fn web_search_endpoint_and_agent_toggle_work() {
         "http://example.com/http-source"
     );
 
-    // Provider failures surface as 502 with the provider detail.
     *search.fail.lock() = true;
     let (status, body) = send_json(
         &env.app,
@@ -3154,7 +3046,6 @@ async fn web_search_endpoint_and_agent_toggle_work() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body.contains("Web search failed"));
 
-    // Unconfigured deployments return 503.
     env.state.web_search = None;
     env.app = build_router(env.state.clone());
     let (status, body) = send_json(
@@ -3202,7 +3093,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
     .await;
     let (_, token) = register_user(&env, "GraphRAG Tester").await;
 
-    // 1. Create notebook
     let (status, nb_body) = send_json(
         &env.app,
         Method::POST,
@@ -3218,7 +3108,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         .to_string();
     let nb_uuid = Uuid::parse_str(&nb_id).unwrap();
 
-    // 2. Create two sources that share a bridge entity ("Replication Fork")
     let (_, s1_body) = send_json(
         &env.app,
         Method::POST,
@@ -3253,7 +3142,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         .to_string();
     let s2_uuid = Uuid::parse_str(&s2_id).unwrap();
 
-    // 3. Process the 2 EXTRACT jobs -> should enqueue EMBED_SOURCE and INDEX_GRAPH jobs
     let extract_msgs = env.queue.take_messages();
     assert_eq!(extract_msgs.len(), 2);
     for msg in extract_msgs {
@@ -3269,7 +3157,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         assert_eq!(st, StatusCode::OK);
     }
 
-    // 4. Script structured GraphRAG extraction responses for the two sources
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: json!({
@@ -3350,7 +3237,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         tool_calls: Vec::new(),
     });
 
-    // 5. Process all enqueued background jobs (EMBED_SOURCE + INDEX_GRAPH for both sources)
     let bg_msgs = env.queue.take_messages();
     assert_eq!(
         bg_msgs.len(),
@@ -3370,7 +3256,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         assert_eq!(st, StatusCode::OK);
     }
 
-    // 6. Verify merged cross-source entity & native SurrealDB 4 graph edges
     let mut verify_res = env
         .state
         .db
@@ -3393,7 +3278,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
     assert_eq!(fork_mentions, vec![2], "Replication Fork must have 2 chunk mentions across sources");
     assert_eq!(emb_lens, vec![4], "KG entities must store vector embeddings when enabled");
 
-    // 7. Verify multi-hop pathfinding across BOTH sources: DNA Helicase -> Replication Fork -> ATR Checkpoint -> Cell Cycle
     let paths_res = env
         .state
         .graph_rag
@@ -3410,7 +3294,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         "Evidence passages must come from both participating sources"
     );
 
-    // 8. Verify selectedSourceIds scoping isolates Source 1 from Source 2
     let scoped_paths = env
         .state
         .graph_rag
@@ -3432,7 +3315,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         "Scoped search on Source 2 must find ATR Checkpoint"
     );
 
-    // 9. Verify Agentic GraphRAG tools work end-to-end inside `/chat` and produce grounded citations
     env.ai.clear();
     env.ai.push_complete(AiCompletionResponse {
         content: String::new(),
@@ -3497,8 +3379,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         "GraphRAG tool calls must collect grounded citations from both sources"
     );
 
-    // 10. Delete Source 2 -> orphaned entities (ATR Checkpoint, Cell Cycle) must be cleaned up,
-    // while DNA Helicase and Replication Fork remain intact.
     let (del_status, _) = send_json(
         &env.app,
         Method::DELETE,
@@ -3524,7 +3404,6 @@ async fn graph_rag_cross_source_extraction_traversal_and_agent_tools() {
         vec!["dna helicase".to_string(), "replication fork".to_string()]
     );
 
-    // 11. If an INDEX_GRAPH job fails permanently, the source stays READY (not FAILED)
     let (_, s3_body) = send_json(
         &env.app,
         Method::POST,
@@ -3629,7 +3508,6 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
     )
     .unwrap();
 
-    // Process EXTRACT -> EMBED_SOURCE (4-dim)
     for msg in env.queue.take_messages() {
         let (st, _) = send_internal_job(
             &env.app,
@@ -3655,7 +3533,6 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
         assert_eq!(st, StatusCode::OK);
     }
 
-    // Seed a 4-dim KG entity as well
     let ent_id = escruta_core::db::rid("kg_entities", Uuid::now_v7());
     env.state
         .db
@@ -3681,7 +3558,6 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
         .check()
         .unwrap();
 
-    // Now switch vector index configuration from 4 dims to 8 dims
     escruta_core::db::ensure_vector_index_with_params(
         &env.state.db,
         EmbeddingIndexType::Hnsw,
@@ -3690,7 +3566,6 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
     .await
     .expect("reconciling vector index from dim=4 to dim=8 must succeed");
 
-    // Old 4-dim embeddings must have been cleared so 8-dim writes & searches succeed
     let mut cleared_res = env
         .state
         .db
@@ -3703,7 +3578,6 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
     let remaining_4d: Option<i64> = cleared_res.take(0).unwrap();
     assert_eq!(remaining_4d.unwrap_or(0), 0);
 
-    // Writing an 8-dim vector to both source_chunks and kg_entities must now succeed
     let vec8: Vec<f32> = vec![0.125; 8];
     env.state
         .db
@@ -3721,7 +3595,6 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
         .check()
         .unwrap();
 
-    // Even if a query runs with 4-dim provider against 8-dim rows, array::len guard prevents cosine() crash
     let hits = env
         .state
         .retrieval
