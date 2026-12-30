@@ -45,7 +45,7 @@ cp .dev.vars.example .dev.vars
 
 | Variable                  | Purpose                                                                           |
 | ------------------------- | --------------------------------------------------------------------------------- |
-| `ESCRUTA_INTERNAL_SECRET` | Shared secret authenticating internal routes and signing WebSocket tickets        |
+| `ESCRUTA_INTERNAL_SECRET` | Shared secret authenticating edge-blocked `/internal/jobs/*` routes (optional) |
 | `ESCRUTA_DB_URL`          | SurrealDB Earth or local SurrealDB URL (`https://`, `http://`, `wss://`, `ws://`) |
 | `ESCRUTA_AI_BASE_URL`     | OpenAI-compatible AI provider base URL                                            |
 | `ESCRUTA_AI_API_KEY`      | AI provider API key                                                               |

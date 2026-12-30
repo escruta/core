@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, DEFAULT_DEV_INTERNAL_SECRET, EmbeddingIndexType};
+use crate::config::{AppConfig, EmbeddingIndexType};
 use crate::db;
 use crate::error::AppError;
 use crate::routes::build_router;
@@ -9,9 +9,7 @@ use crate::services::extractor::build_content_extractor;
 use crate::services::queue::{
     JobExecutionOutcome, QueueJobKind, QueueJobMessage, WorkerQueueJobQueue,
 };
-use crate::services::realtime::{
-    RealtimeEnvelope, WorkerRealtimePublisher, verify_ws_ticket_with_secret,
-};
+use crate::services::realtime::{RealtimeEnvelope, WorkerRealtimePublisher};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -112,13 +110,6 @@ fn env_value(env: &Env, key: &str) -> Option<String> {
         .ok()
         .map(|value| value.to_string())
         .or_else(|| env.secret(key).ok().map(|value| value.to_string()))
-}
-
-fn resolve_internal_secret(env: &Env) -> String {
-    env_value(env, "ESCRUTA_INTERNAL_SECRET")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_DEV_INTERNAL_SECRET.to_string())
 }
 
 async fn build_runtime(env: &Env) -> anyhow::Result<WorkerRuntime> {
@@ -223,8 +214,18 @@ async fn handle_websocket_upgrade(
         return Ok(json_error(StatusCode::UNAUTHORIZED, "Missing WebSocket ticket"));
     }
 
-    let secret = resolve_internal_secret(&env);
-    let Some(user_id) = verify_ws_ticket_with_secret(&secret, &ticket) else {
+    let rt = match runtime(&env).await {
+        Ok(rt) => rt,
+        Err(err) => {
+            worker::console_error!("Failed to initialize Escruta Core Worker: {err:#}");
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to initialize Escruta Core Worker",
+            ));
+        }
+    };
+
+    let Some(user_id) = rt.state.realtime.verify_ws_ticket(&ticket).await else {
         return Ok(json_error(
             StatusCode::UNAUTHORIZED,
             "Invalid or expired WebSocket ticket",

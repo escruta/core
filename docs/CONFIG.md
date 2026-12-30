@@ -6,7 +6,7 @@ Application defaults live in `src/config.rs` (`AppConfig::from_lookup`). Sensiti
 
 | Variable                             | Description                                                                                                   | Default                 |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------- | ----------------------- |
-| `ESCRUTA_INTERNAL_SECRET`            | Shared secret authenticating internal routes and signing HMAC-SHA256 WebSocket tickets                        | (Required in prod)      |
+| `ESCRUTA_INTERNAL_SECRET`            | Shared secret authenticating edge-blocked `/internal/jobs/*` routes (not used for WebSocket tickets)          | (Dev default if unset)  |
 | `ESCRUTA_DB_URL`                     | SurrealDB 4 / SurrealDB Earth URL (`https://`, `http://`, `wss://`, `ws://`; WS mapped to HTTP(S) on Workers) | `http://localhost:8000` |
 | `ESCRUTA_DB_NAMESPACE`               | SurrealDB namespace                                                                                           | `main`                  |
 | `ESCRUTA_DB_DATABASE`                | SurrealDB database                                                                                            | `main`                  |

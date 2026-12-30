@@ -2039,7 +2039,18 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
         .state
         .realtime
         .verify_ws_ticket(ticket)
+        .await
         .expect("ticket should verify cleanly");
+
+    // Ticket is single-use and random/invalid tickets are rejected.
+    assert!(env.state.realtime.verify_ws_ticket(ticket).await.is_none());
+    assert!(
+        env.state
+            .realtime
+            .verify_ws_ticket("invalid-ticket")
+            .await
+            .is_none()
+    );
 
     let (_, me_body) = send_json(&env.app, Method::GET, "/users/me", Some(&token), None).await;
     let me_uid = Uuid::parse_str(serde_json::from_str::<Value>(&me_body).unwrap()["id"].as_str().unwrap()).unwrap();

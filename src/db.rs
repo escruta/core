@@ -23,6 +23,11 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "Knowledge graph entities, relations, chunk mentions, and GraphRAG indexing jobs",
         include_str!("../migrations/0002_knowledge_graph.surql"),
     ),
+    (
+        "0003_ws_tickets",
+        "Opaque single-use WebSocket tickets stored in SurrealDB",
+        include_str!("../migrations/0003_ws_tickets.surql"),
+    ),
 ];
 
 #[derive(Debug, SurrealValue)]

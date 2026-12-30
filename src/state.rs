@@ -66,7 +66,7 @@ impl AppState {
             email_sender.clone(),
             rate_limit.clone(),
         );
-        let realtime = RealtimeService::new(realtime_publisher, &config);
+        let realtime = RealtimeService::new(realtime_publisher, db.clone());
         let chunk_indexing = ChunkIndexingService::new(db.clone());
         let retrieval = RetrievalService::new(db.clone(), embedding.clone());
         let graph_rag = GraphRagService::new(db.clone(), ai.clone(), embedding.clone());

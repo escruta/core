@@ -1,15 +1,27 @@
-use crate::config::AppConfig;
+use crate::db::{record_id_to_uuid, rid, rid_str, Db};
+use crate::error::AppResult;
+use crate::services::token::hash_sha256_hex;
 use async_trait::async_trait;
-use chrono::Utc;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
+use surrealdb::types::{RecordId, SurrealValue};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
 const WS_TICKET_TTL_SECONDS: u64 = 60;
+
+#[derive(Debug, SurrealValue)]
+struct DbWsTicket {
+    user: RecordId,
+    expires_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,15 +128,12 @@ impl RealtimePublisher for WorkerRealtimePublisher {
 #[derive(Clone)]
 pub struct RealtimeService {
     publisher: std::sync::Arc<dyn RealtimePublisher>,
-    ticket_secret: String,
+    db: Db,
 }
 
 impl RealtimeService {
-    pub fn new(publisher: std::sync::Arc<dyn RealtimePublisher>, config: &AppConfig) -> Self {
-        Self {
-            publisher,
-            ticket_secret: config.internal_secret.clone(),
-        }
+    pub fn new(publisher: std::sync::Arc<dyn RealtimePublisher>, db: Db) -> Self {
+        Self { publisher, db }
     }
 
     pub async fn publish<T: Serialize>(&self, user_id: Uuid, event_name: &str, data: &T) {
@@ -135,51 +144,57 @@ impl RealtimeService {
         self.publisher.publish(user_id, event_name, value).await;
     }
 
-    pub fn issue_ws_ticket(&self, user_id: Uuid) -> WsTicketResponse {
-        let exp = Utc::now().timestamp() + WS_TICKET_TTL_SECONDS as i64;
-        let payload = format!("{user_id}.{exp}");
-        let signature = sign_hmac_hex(&self.ticket_secret, &payload);
-        WsTicketResponse {
-            ticket: format!("{payload}.{signature}"),
+    pub async fn issue_ws_ticket(&self, user_id: Uuid) -> AppResult<WsTicketResponse> {
+        let mut random_bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut random_bytes);
+        let ticket = URL_SAFE_NO_PAD.encode(random_bytes);
+        let ticket_hash = hash_sha256_hex(&ticket);
+        let expires_at = Utc::now() + ChronoDuration::seconds(WS_TICKET_TTL_SECONDS as i64);
+
+        self.db
+            .query(
+                r#"
+                CREATE $id CONTENT {
+                    user: $user,
+                    expires_at: $expires_at
+                } RETURN NONE
+                "#,
+            )
+            .bind(("id", rid_str("ws_tickets", &ticket_hash)))
+            .bind(("user", rid("users", user_id)))
+            .bind(("expires_at", expires_at))
+            .await?
+            .check()?;
+
+        Ok(WsTicketResponse {
+            ticket,
             expires_in_seconds: WS_TICKET_TTL_SECONDS,
             ws_path: "/api/notifications/ws".to_string(),
+        })
+    }
+
+    pub async fn verify_ws_ticket(&self, ticket: &str) -> Option<Uuid> {
+        let trimmed = ticket.trim();
+        if trimmed.is_empty() {
+            return None;
         }
+        let ticket_hash = hash_sha256_hex(trimmed);
+        let mut res = self
+            .db
+            .query("DELETE $id RETURN BEFORE")
+            .bind(("id", rid_str("ws_tickets", &ticket_hash)))
+            .await
+            .ok()?
+            .check()
+            .ok()?;
+
+        let deleted: Vec<DbWsTicket> = res.take(0).ok()?;
+        let row = deleted.into_iter().next()?;
+        if row.expires_at < Utc::now() {
+            return None;
+        }
+        record_id_to_uuid(&row.user).ok()
     }
-
-    pub fn verify_ws_ticket(&self, ticket: &str) -> Option<Uuid> {
-        verify_ws_ticket_with_secret(&self.ticket_secret, ticket)
-    }
-}
-
-pub fn verify_ws_ticket_with_secret(secret: &str, ticket: &str) -> Option<Uuid> {
-    let mut parts = ticket.split('.');
-    let user_str = parts.next()?;
-    let exp_str = parts.next()?;
-    let sig_hex = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-
-    let user_id = Uuid::parse_str(user_str).ok()?;
-    let exp: i64 = exp_str.parse().ok()?;
-    if exp < Utc::now().timestamp() {
-        return None;
-    }
-
-    let sig_bytes = hex::decode(sig_hex).ok()?;
-    let payload = format!("{user_str}.{exp_str}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
-    mac.update(payload.as_bytes());
-    mac.verify_slice(&sig_bytes).ok()?;
-
-    Some(user_id)
-}
-
-pub fn sign_hmac_hex(secret: &str, payload: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 accepts keys of any length");
-    mac.update(payload.as_bytes());
-    hex::encode(mac.finalize().into_bytes())
 }
 
 pub fn constant_time_secret_eq(expected: &str, provided: &str) -> bool {
@@ -198,35 +213,6 @@ pub fn constant_time_secret_eq(expected: &str, provided: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct DummyPublisher;
-
-    #[async_trait]
-    impl RealtimePublisher for DummyPublisher {
-        async fn publish(&self, _user_id: Uuid, _event_name: &str, _data: Value) {}
-    }
-
-    #[test]
-    fn signs_and_verifies_ws_ticket() {
-        let mut cfg = AppConfig::from_lookup(|_| None);
-        cfg.internal_secret = "super-secret-key".to_string();
-
-        let svc = RealtimeService::new(std::sync::Arc::new(DummyPublisher), &cfg);
-        let uid = Uuid::new_v4();
-
-        let issued = svc.issue_ws_ticket(uid);
-        assert_eq!(svc.verify_ws_ticket(&issued.ticket), Some(uid));
-        assert_eq!(svc.verify_ws_ticket("invalid.ticket.value"), None);
-
-        let replacement = if issued.ticket.ends_with('0') { '1' } else { '0' };
-        let tampered = format!("{}{}", &issued.ticket[..issued.ticket.len() - 1], replacement);
-        assert_eq!(svc.verify_ws_ticket(&tampered), None);
-
-        let expired_payload = format!("{uid}.{}", Utc::now().timestamp() - 10);
-        let expired_sig = sign_hmac_hex(&cfg.internal_secret, &expired_payload);
-        let expired_ticket = format!("{expired_payload}.{expired_sig}");
-        assert_eq!(svc.verify_ws_ticket(&expired_ticket), None);
-    }
 
     #[test]
     fn constant_time_secret_compare_works() {

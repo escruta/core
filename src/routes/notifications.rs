@@ -15,5 +15,5 @@ async fn issue_ws_ticket(
     State(state): State<AppState>,
 ) -> AppResult<Json<WsTicketResponse>> {
     let user = auth.load_user(&state.db).await?;
-    Ok(Json(state.realtime.issue_ws_ticket(user.id)))
+    Ok(Json(state.realtime.issue_ws_ticket(user.id).await?))
 }
