@@ -51,7 +51,40 @@ pnpm dev
 
 ## Configuration
 
-Copy `.dev.vars.example` to `.dev.vars` and fill in your SurrealDB + AI credentials for local development with `cf dev` (Cloudflare loads `.dev.vars` automatically). Required variables: `ESCRUTA_INTERNAL_SECRET`, `ESCRUTA_DB_URL`, `ESCRUTA_AI_BASE_URL`, `ESCRUTA_AI_API_KEY`, `ESCRUTA_AI_MODEL`, and `ESCRUTA_EMBEDDING_MODEL`. Everything else is optional or has a default. Worker vars/defaults, bindings, triggers, Durable Object exports, and limits live in `cloudflare.config.ts`; `wrangler.config.ts` holds only the `worker-build --release` tooling build command used by the Wrangler delegate. Production secrets are set with `cf workers secrets update`.
+For local development, copy `.dev.vars.example` to `.dev.vars` and fill in your credentials; `cf dev` loads `.dev.vars` automatically:
+
+```bash
+cp .dev.vars.example .dev.vars
+```
+
+### Required variables
+
+| Variable                  | Purpose                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------- |
+| `ESCRUTA_INTERNAL_SECRET` | Shared secret authenticating internal routes and signing WebSocket tickets        |
+| `ESCRUTA_DB_URL`          | SurrealDB Earth or local SurrealDB URL (`https://`, `http://`, `wss://`, `ws://`) |
+| `ESCRUTA_AI_BASE_URL`     | OpenAI-compatible AI provider base URL                                            |
+| `ESCRUTA_AI_API_KEY`      | AI provider API key                                                               |
+| `ESCRUTA_AI_MODEL`        | Chat/generation model ID                                                          |
+| `ESCRUTA_EMBEDDING_MODEL` | OpenAI-compatible embedding model ID                                              |
+
+Everything else is optional or has a default. Embeddings reuse `ESCRUTA_AI_BASE_URL` / `ESCRUTA_AI_API_KEY` unless overridden, and TinyFish web tools stay hidden until `ESCRUTA_TINYFISH_API_KEY` is configured.
+
+### Configuration files
+
+| File                   | Responsibility                                                                     |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `.dev.vars.example`    | Template for local secrets and overrides (`.dev.vars`)                             |
+| `cloudflare.config.ts` | Worker vars/defaults, bindings, Queue triggers, Durable Object exports, and limits |
+| `wrangler.config.ts`   | Tooling-only `worker-build --release` build command used by the Wrangler delegate  |
+
+Production secrets are managed with `cf`:
+
+```bash
+cf workers secrets update ESCRUTA_INTERNAL_SECRET --worker escruta-core --type secret_text
+```
+
+See [Configuration](docs/CONFIG.md) for the full environment variable reference and [Deployment](docs/DEPLOY.md) for provisioning and production secret setup.
 
 ## Documentation
 
