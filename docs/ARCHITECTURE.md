@@ -1,6 +1,20 @@
 # Architecture
 
-The request flow diagram is in the [README](../README.md#architecture). The principles below are enforced across `core/`.
+```text
+@app/ (Tauri / Web)
+  ├── HTTPS + Chat SSE Stream ──► Cloudflare Worker (Rust + workers-rs, src/worker_entry.rs)
+  │                                  ├── Axum router (src/routes/, worker `http` feature)
+  │                                  │     ├── Queues (JOBS_QUEUE)     ← async job dispatch
+  │                                  │     ├── Email Service (EMAIL)   ← OTP emails
+  │                                  │     └── Durable Objects         ← realtime events
+  │                                  ├── Queue Consumer (escruta-jobs → DLQ)
+  │                                  │     └── Runs Rust source/tool jobs in-Worker
+  │                                  └── SurrealDB Earth (HTTP transport, fetch-based)
+  └── WSS /api/notifications/ws ──► Edge HMAC ticket check ──► UserRealtimeHub DO
+                                                               (Rust, WebSocket Hibernation)
+```
+
+The principles below are enforced across `core/`.
 
 ## Key serverless principles
 

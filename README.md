@@ -4,23 +4,7 @@ Serverless core backend engine for the Escruta research assistant platform, runn
 
 Bindings: **Cloudflare Queues + Durable Objects + Cloudflare Email Service + SurrealDB Earth**.
 
-## Architecture
-
-```text
-@app/ (Tauri / Web)
-  ├── HTTPS + Chat SSE Stream ──► Cloudflare Worker (Rust + workers-rs, src/worker_entry.rs)
-  │                                  ├── Axum router (src/routes/, worker `http` feature)
-  │                                  │     ├── Queues (JOBS_QUEUE)     ← async job dispatch
-  │                                  │     ├── Email Service (EMAIL)   ← OTP emails
-  │                                  │     └── Durable Objects         ← realtime events
-  │                                  ├── Queue Consumer (escruta-jobs → DLQ)
-  │                                  │     └── Runs Rust source/tool jobs in-Worker
-  │                                  └── SurrealDB Earth (HTTP transport, fetch-based)
-  └── WSS /api/notifications/ws ──► Edge HMAC ticket check ──► UserRealtimeHub DO
-                                                               (Rust, WebSocket Hibernation)
-```
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the serverless principles enforced across `core/`.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the request flow diagram and the serverless principles enforced across `core/`.
 
 ## Getting Started
 
@@ -88,7 +72,7 @@ See [Configuration](docs/CONFIG.md) for the full environment variable reference 
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md): serverless principles enforced across `core/`.
+- [Architecture](docs/ARCHITECTURE.md): request flow diagram and serverless principles enforced across `core/`.
 - [Deployment](docs/DEPLOY.md): provision Cloudflare resources, set production secrets, and deploy.
 - [Development](docs/DEV.md): local Worker runtime, database migrations, and verification commands.
 - [Configuration](docs/CONFIG.md): full environment variable reference.
