@@ -59,7 +59,7 @@ Everything else is optional or has a default. Embeddings reuse `ESCRUTA_AI_BASE_
 | File                   | Responsibility                                                                    |
 | ---------------------- | --------------------------------------------------------------------------------- |
 | `.dev.vars.example`    | Template for local secrets and overrides (`.dev.vars`)                            |
-| `cloudflare.config.ts` | Worker vars/defaults, bindings, Queue triggers, and Durable Object exports        |
+| `cloudflare.config.ts` | Worker bindings, Queue triggers, and Durable Object exports                       |
 | `wrangler.config.ts`   | Tooling-only `worker-build --release` build command used by the Wrangler delegate |
 
 Production secrets are managed with `cf`:

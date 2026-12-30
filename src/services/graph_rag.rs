@@ -1,9 +1,8 @@
-use crate::config::AppConfig;
 use crate::db::{is_unique_violation, record_id_to_uuid, rid, Db};
 use crate::error::AppResult;
 use crate::models::{DbSourceChunk, SourceChunkRow};
 use crate::services::ai::{complete_structured, AiProvider};
-use crate::services::embedding::EmbeddingProvider;
+use crate::services::embedding::{EMBEDDING_BATCH_SIZE, EmbeddingProvider};
 use crate::services::retrieval::RetrievedDocument;
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
@@ -25,6 +24,8 @@ const MAX_EXPLORE_NEIGHBORS: usize = 24;
 const MAX_EXPLORE_EVIDENCE_DOCS: usize = 10;
 const MAX_PATH_RESULTS: usize = 3;
 const MAX_NOTEBOOK_EDGES_FOR_PATHFINDING: i64 = 1_000;
+const MAX_CHUNKS: usize = 24;
+const EXTRACTION_PARALLELISM: usize = 4;
 
 const GRAPH_EXTRACTION_SYSTEM_PROMPT: &str = r#"You are a knowledge graph extraction engine for a research assistant.
 Extract the most important domain entities (concepts, people, organizations, methods, theories, technologies, events, terms) and the explicit relationships between them from the provided document chunks.
@@ -273,9 +274,6 @@ pub struct GraphRagService {
     db: Db,
     ai: Arc<dyn AiProvider>,
     embedding: Arc<dyn EmbeddingProvider>,
-    max_chunks: usize,
-    parallelism: usize,
-    embedding_batch_size: usize,
 }
 
 impl GraphRagService {
@@ -283,16 +281,8 @@ impl GraphRagService {
         db: Db,
         ai: Arc<dyn AiProvider>,
         embedding: Arc<dyn EmbeddingProvider>,
-        config: &AppConfig,
     ) -> Self {
-        Self {
-            db,
-            ai,
-            embedding,
-            max_chunks: config.graph_rag_max_chunks.clamp(1, 200),
-            parallelism: config.graph_rag_parallelism.clamp(1, 16),
-            embedding_batch_size: config.embedding_batch_size.clamp(1, 256),
-        }
+        Self { db, ai, embedding }
     }
 
     pub async fn index_source_graph(
@@ -332,10 +322,10 @@ impl GraphRagService {
 
         let chunk_by_index: HashMap<i32, SourceChunkRow> =
             chunks.iter().map(|c| (c.chunk_index, c.clone())).collect();
-        let selected_chunks = select_uniform_chunks(&chunks, self.max_chunks);
+        let selected_chunks = select_uniform_chunks(&chunks, MAX_CHUNKS);
         let windows = group_chunks_into_windows(&selected_chunks);
 
-        let parallelism = self.parallelism.min(windows.len()).max(1);
+        let parallelism = EXTRACTION_PARALLELISM.min(windows.len()).max(1);
         let extraction_results: Vec<AppResult<(Vec<i32>, ExtractedGraphBatch)>> =
             stream::iter(windows)
                 .map(|window| async move {
@@ -952,7 +942,7 @@ impl GraphRagService {
         let model = self.embedding.model_name().to_string();
         let mut count = 0usize;
 
-        for batch in entities.chunks(self.embedding_batch_size) {
+        for batch in entities.chunks(EMBEDDING_BATCH_SIZE) {
             let inputs: Vec<String> = batch
                 .iter()
                 .map(|(_, name, etype, desc)| {

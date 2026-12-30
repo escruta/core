@@ -1,4 +1,3 @@
-use crate::config::AppConfig;
 use crate::db::{is_unique_violation, rid, rid_str, take_count, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -14,6 +13,11 @@ use chrono::{Duration as ChronoDuration, Utc};
 use rand::{Rng, RngExt};
 use std::sync::Arc;
 use uuid::Uuid;
+
+const CODE_LENGTH: usize = 6;
+const CODE_TTL_SECONDS: u64 = 600;
+const MAX_ATTEMPTS: i64 = 5;
+const VERIFICATION_TOKEN_TTL_SECONDS: u64 = 900;
 
 pub struct VerificationOutcome {
     pub new_user: bool,
@@ -33,10 +37,6 @@ pub struct AuthCodeService {
     token_service: TokenService,
     email_sender: Arc<dyn EmailSender>,
     rate_limit: RateLimitService,
-    code_length: usize,
-    code_ttl_seconds: u64,
-    max_attempts: i64,
-    verification_token_ttl_seconds: u64,
 }
 
 impl AuthCodeService {
@@ -45,17 +45,12 @@ impl AuthCodeService {
         token_service: TokenService,
         email_sender: Arc<dyn EmailSender>,
         rate_limit: RateLimitService,
-        config: &AppConfig,
     ) -> Self {
         Self {
             db,
             token_service,
             email_sender,
             rate_limit,
-            code_length: config.auth_code_length,
-            code_ttl_seconds: config.auth_code_ttl_seconds,
-            max_attempts: config.auth_code_max_attempts,
-            verification_token_ttl_seconds: config.auth_verification_token_ttl_seconds,
         }
     }
 
@@ -65,7 +60,7 @@ impl AuthCodeService {
 
         let code = self.generate_code();
         let code_hash = hash_sha256_hex(&code);
-        let expires_at = Utc::now() + ChronoDuration::seconds(self.code_ttl_seconds as i64);
+        let expires_at = Utc::now() + ChronoDuration::seconds(CODE_TTL_SECONDS as i64);
 
         self.db
             .query(
@@ -130,7 +125,7 @@ impl AuthCodeService {
             let attempts = self
                 .increment_attempts(code_rid.clone(), auth_code.attempts)
                 .await;
-            if attempts >= self.max_attempts {
+            if attempts >= MAX_ATTEMPTS {
                 let _ = self
                     .db
                     .query("DELETE $id RETURN NONE")
@@ -175,7 +170,7 @@ impl AuthCodeService {
         let verification_token = URL_SAFE_NO_PAD.encode(random_bytes);
         let hashed_verif = hash_sha256_hex(&verification_token);
         let expires_at =
-            Utc::now() + ChronoDuration::seconds(self.verification_token_ttl_seconds as i64);
+            Utc::now() + ChronoDuration::seconds(VERIFICATION_TOKEN_TTL_SECONDS as i64);
 
         self.db
             .query(
@@ -313,9 +308,9 @@ impl AuthCodeService {
     }
 
     fn generate_code(&self) -> String {
-        let bound: u32 = 10u32.pow(self.code_length as u32);
+        let bound: u32 = 10u32.pow(CODE_LENGTH as u32);
         let number: u32 = rand::rng().random_range(0..bound);
-        format!("{:0width$}", number, width = self.code_length)
+        format!("{:0width$}", number, width = CODE_LENGTH)
     }
 }
 

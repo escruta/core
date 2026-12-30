@@ -430,8 +430,6 @@ async fn setup_test_env_inner(
     config.db_token = std::env::var("ESCRUTA_TEST_DB_TOKEN").unwrap_or_default();
     config.internal_secret = "test-internal-secret".to_string();
     config.rate_limit_enabled = rate_limit_enabled;
-    config.rate_limit_auth = 2;
-    config.rate_limit_window_seconds = 60;
     config.graph_rag_enabled = graph_rag_enabled;
 
     let database = db::connect(&config)
@@ -445,8 +443,7 @@ async fn setup_test_env_inner(
     if let Some(index_type) = vector_index_type {
         config.embedding_model = embedding.model_name().to_string();
         config.embedding_dimensions = embedding.dimensions().max(1);
-        config.embedding_index_type = index_type;
-        db::ensure_vector_index(&database, &config)
+        db::ensure_vector_index_with_params(&database, index_type, config.embedding_dimensions)
             .await
             .expect("SurrealDB 4 vector index should provision cleanly");
     }
@@ -1876,7 +1873,10 @@ async fn surrealdb4_rate_limit_fulltext_cascades_and_live_sse() {
     let env = setup_test_env_with_rate_limit(true).await;
 
     let rl_email = format!("ratelimit-{}@example.com", Uuid::new_v4());
-    for expected in [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+    for expected in [StatusCode::OK; 10]
+        .into_iter()
+        .chain([StatusCode::TOO_MANY_REQUESTS])
+    {
         let (status, _) = send_json(
             &env.app,
             Method::POST,

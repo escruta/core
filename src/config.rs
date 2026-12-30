@@ -3,38 +3,12 @@ use url::Url;
 pub const DEFAULT_DEV_INTERNAL_SECRET: &str = "escruta-dev-internal-secret";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DbAuthLevel {
-    Root,
-    Namespace,
-    Database,
-    None,
-}
-
-impl DbAuthLevel {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ns" | "namespace" => Self::Namespace,
-            "db" | "database" => Self::Database,
-            "none" | "anonymous" => Self::None,
-            _ => Self::Root,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingIndexType {
     Hnsw,
     DiskAnn,
 }
 
 impl EmbeddingIndexType {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "DISKANN" | "DISK_ANN" => Self::DiskAnn,
-            _ => Self::Hnsw,
-        }
-    }
-
     pub fn as_surql_str(self) -> &'static str {
         match self {
             Self::Hnsw => "HNSW",
@@ -51,10 +25,7 @@ pub struct AppConfig {
     pub db_user: String,
     pub db_password: String,
     pub db_token: String,
-    pub db_auth_level: DbAuthLevel,
-    pub db_auto_migrate: bool,
     pub internal_secret: String,
-    pub ws_ticket_ttl_seconds: u64,
     pub ai_base_url: String,
     pub ai_api_key: String,
     pub ai_model: String,
@@ -64,33 +35,11 @@ pub struct AppConfig {
     pub embedding_api_key: String,
     pub embedding_model: String,
     pub embedding_dimensions: usize,
-    pub embedding_send_dimensions: bool,
-    pub embedding_index_type: EmbeddingIndexType,
-    pub embedding_batch_size: usize,
     pub session_expiration_seconds: u64,
-    pub auth_code_length: usize,
-    pub auth_code_ttl_seconds: u64,
-    pub auth_code_max_attempts: i64,
-    pub auth_verification_token_ttl_seconds: u64,
     pub mail_from: String,
-    pub mail_log_code: bool,
-    pub jobs_summary_parallelism: usize,
-    pub jobs_summary_max_chunks: usize,
     pub graph_rag_enabled: bool,
-    pub graph_rag_max_chunks: usize,
-    pub graph_rag_parallelism: usize,
     pub rate_limit_enabled: bool,
-    pub rate_limit_auth: i64,
-    pub rate_limit_chat: i64,
-    pub rate_limit_window_seconds: u64,
     pub tinyfish_api_key: String,
-    pub tinyfish_fetch_url: String,
-    pub tinyfish_search_url: String,
-    pub web_search_enabled: bool,
-    pub web_search_max_results: usize,
-    pub web_search_location: String,
-    pub web_search_language: String,
-    pub job_max_attempts: u32,
 }
 
 impl AppConfig {
@@ -105,16 +54,6 @@ impl AppConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(default)
         };
-        let env_i64 = |key: &str, default: i64| {
-            env_parse(key)
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(default)
-        };
-        let env_usize = |key: &str, default: usize| {
-            env_parse(key)
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(default)
-        };
         let env_bool = |key: &str, default: bool| {
             env_parse(key)
                 .and_then(|v| match v.to_ascii_lowercase().as_str() {
@@ -125,9 +64,7 @@ impl AppConfig {
                 .unwrap_or(default)
         };
 
-        let internal_secret = env_string("ESCRUTA_INTERNAL_SECRET", "")
-            .trim()
-            .to_string();
+        let internal_secret = env_string("ESCRUTA_INTERNAL_SECRET", "").trim().to_string();
         let resolved_secret = if internal_secret.is_empty() {
             DEFAULT_DEV_INTERNAL_SECRET.to_string()
         } else {
@@ -142,8 +79,16 @@ impl AppConfig {
         let embedding_api_key_raw = env_string("ESCRUTA_EMBEDDING_API_KEY", "")
             .trim()
             .to_string();
-        let embedding_dimensions_raw = env_parse("ESCRUTA_EMBEDDING_DIMENSIONS")
-            .and_then(|v| v.parse::<usize>().ok());
+        let embedding_base_url = if embedding_base_url_raw.is_empty() {
+            ai_base_url.clone()
+        } else {
+            embedding_base_url_raw
+        };
+        let embedding_api_key = if embedding_api_key_raw.is_empty() {
+            ai_api_key.clone()
+        } else {
+            embedding_api_key_raw
+        };
 
         Self {
             db_url: env_string("ESCRUTA_DB_URL", "http://localhost:8000"),
@@ -152,85 +97,31 @@ impl AppConfig {
             db_user: env_string("ESCRUTA_DB_USER", "root"),
             db_password: env_string("ESCRUTA_DB_PASSWORD", "root"),
             db_token: env_string("ESCRUTA_DB_TOKEN", ""),
-            db_auth_level: DbAuthLevel::parse(&env_string("ESCRUTA_DB_AUTH_LEVEL", "root")),
-            db_auto_migrate: env_bool("ESCRUTA_DB_AUTO_MIGRATE", true),
             internal_secret: resolved_secret,
-            ws_ticket_ttl_seconds: env_u64("ESCRUTA_WS_TICKET_TTL_SECONDS", 60).clamp(10, 600),
-            embedding_base_url: if embedding_base_url_raw.is_empty() {
-                ai_base_url.clone()
-            } else {
-                embedding_base_url_raw
-            },
-            embedding_api_key: if embedding_api_key_raw.is_empty() {
-                ai_api_key.clone()
-            } else {
-                embedding_api_key_raw
-            },
-            embedding_model: env_string("ESCRUTA_EMBEDDING_MODEL", "").trim().to_string(),
-            embedding_dimensions: embedding_dimensions_raw.unwrap_or(1536).clamp(1, 65_536),
-            embedding_send_dimensions: embedding_dimensions_raw.is_some(),
-            embedding_index_type: EmbeddingIndexType::parse(&env_string(
-                "ESCRUTA_EMBEDDING_INDEX_TYPE",
-                "HNSW",
-            )),
-            embedding_batch_size: env_usize("ESCRUTA_EMBEDDING_BATCH_SIZE", 64).clamp(1, 256),
             ai_base_url,
             ai_api_key,
             ai_model: env_string("ESCRUTA_AI_MODEL", ""),
             ai_session_header: env_string("ESCRUTA_AI_SESSION_HEADER", ""),
             ai_session_id: env_string("ESCRUTA_AI_SESSION_ID", ""),
+            embedding_base_url,
+            embedding_api_key,
+            embedding_model: env_string("ESCRUTA_EMBEDDING_MODEL", "").trim().to_string(),
+            embedding_dimensions: env_parse("ESCRUTA_EMBEDDING_DIMENSIONS")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1536)
+                .clamp(1, 65_536),
             session_expiration_seconds: env_u64("ESCRUTA_SESSION_EXPIRATION_SECONDS", 3600),
-            auth_code_length: env_usize("ESCRUTA_AUTH_CODE_LENGTH", 6).clamp(4, 9),
-            auth_code_ttl_seconds: env_u64("ESCRUTA_AUTH_CODE_TTL_SECONDS", 600),
-            auth_code_max_attempts: env_i64("ESCRUTA_AUTH_CODE_MAX_ATTEMPTS", 5),
-            auth_verification_token_ttl_seconds: env_u64(
-                "ESCRUTA_AUTH_VERIFICATION_TOKEN_TTL_SECONDS",
-                900,
-            ),
             mail_from: env_string("ESCRUTA_MAIL_FROM", "noreply@escruta.com"),
-            mail_log_code: env_bool("ESCRUTA_MAIL_LOG_CODE", true),
-            jobs_summary_parallelism: env_usize("ESCRUTA_JOBS_SUMMARY_PARALLELISM", 5).max(1),
-            jobs_summary_max_chunks: env_usize("ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS", 12),
             graph_rag_enabled: env_bool("ESCRUTA_GRAPH_RAG_ENABLED", true),
-            graph_rag_max_chunks: env_usize("ESCRUTA_GRAPH_RAG_MAX_CHUNKS", 24).clamp(1, 200),
-            graph_rag_parallelism: env_usize("ESCRUTA_GRAPH_RAG_PARALLELISM", 4).clamp(1, 16),
             rate_limit_enabled: env_bool("ESCRUTA_RATE_LIMIT_ENABLED", true),
-            rate_limit_auth: env_i64("ESCRUTA_RATE_LIMIT_AUTH", 10),
-            rate_limit_chat: env_i64("ESCRUTA_RATE_LIMIT_CHAT", 30),
-            rate_limit_window_seconds: env_u64("ESCRUTA_RATE_LIMIT_WINDOW", 60),
             tinyfish_api_key: env_string("ESCRUTA_TINYFISH_API_KEY", "")
                 .trim()
                 .to_string(),
-            tinyfish_fetch_url: env_string(
-                "ESCRUTA_TINYFISH_FETCH_URL",
-                "https://api.fetch.tinyfish.ai",
-            )
-            .trim()
-            .to_string(),
-            tinyfish_search_url: env_string(
-                "ESCRUTA_TINYFISH_SEARCH_URL",
-                "https://api.search.tinyfish.ai",
-            )
-            .trim()
-            .to_string(),
-            web_search_enabled: env_bool("ESCRUTA_WEB_SEARCH_ENABLED", true),
-            web_search_max_results: env_usize("ESCRUTA_WEB_SEARCH_MAX_RESULTS", 5).clamp(1, 10),
-            web_search_location: env_string("ESCRUTA_WEB_SEARCH_LOCATION", "")
-                .trim()
-                .to_string(),
-            web_search_language: env_string("ESCRUTA_WEB_SEARCH_LANGUAGE", "")
-                .trim()
-                .to_string(),
-            job_max_attempts: env_usize("ESCRUTA_JOB_MAX_ATTEMPTS", 4).clamp(1, 100) as u32,
         }
     }
 
     pub fn is_embeddings_enabled(&self) -> bool {
         !self.embedding_model.trim().is_empty()
-    }
-
-    pub fn is_web_search_configured(&self) -> bool {
-        self.web_search_enabled && !self.tinyfish_api_key.is_empty()
     }
 
     pub fn surreal_endpoint(&self) -> anyhow::Result<String> {
@@ -286,8 +177,7 @@ mod tests {
             "https://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
         );
         assert_eq!(
-            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc/")
-                .unwrap(),
+            normalize_surreal_url("wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth/rpc/").unwrap(),
             "wss://06gq7rerilpj12gv0o92kbshsk.surrealdb.earth"
         );
         assert_eq!(

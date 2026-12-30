@@ -20,9 +20,9 @@ If you prefer a local SurrealDB 4 instead of SurrealDB Earth, start it with `doc
 
 ## Database migrations
 
-Migrations live in `migrations/` (`0001_schema.surql`, `0002_knowledge_graph.surql`) and run atomically inside transactions tracked in `_migrations`. When `ESCRUTA_EMBEDDING_MODEL` is configured, startup also provisions the SurrealDB 4 vector indexes (`HNSW` or `DISKANN`) on `source_chunks.embedding` and `kg_entities.embedding`.
+Migrations live in `migrations/` (`0001_schema.surql`, `0002_knowledge_graph.surql`) and run atomically inside transactions tracked in `_migrations`. When `ESCRUTA_EMBEDDING_MODEL` is configured, startup also provisions the SurrealDB 4 `HNSW` vector indexes on `source_chunks.embedding` and `kg_entities.embedding`.
 
-On Workers, the isolate initializes lazily on the first request/queue message and runs migrations when `ESCRUTA_DB_AUTO_MIGRATE=true` (default). Set `ESCRUTA_DB_AUTO_MIGRATE=false` in `cloudflare.config.ts` for faster cold starts once migrations are managed externally.
+On Workers, the isolate initializes lazily on the first request/queue message and always runs the idempotent embedded migrations.
 
 ## Development & verification commands
 

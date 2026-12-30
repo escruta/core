@@ -7,6 +7,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub const EMBEDDING_BATCH_SIZE: usize = 64;
+
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
     fn is_enabled(&self) -> bool;
@@ -58,7 +60,6 @@ pub struct OpenAiEmbeddingProvider {
     api_key: String,
     model: String,
     dimensions: usize,
-    send_dimensions: bool,
     session_header: Option<(String, String)>,
 }
 
@@ -99,7 +100,6 @@ impl OpenAiEmbeddingProvider {
             api_key: config.embedding_api_key.clone(),
             model: model.to_string(),
             dimensions: config.embedding_dimensions,
-            send_dimensions: config.embedding_send_dimensions,
             session_header,
         })
     }
@@ -116,9 +116,7 @@ impl OpenAiEmbeddingProvider {
 
         if include_optional {
             body["encoding_format"] = Value::String("float".to_string());
-            if self.send_dimensions {
-                body["dimensions"] = Value::from(self.dimensions);
-            }
+            body["dimensions"] = Value::from(self.dimensions);
         }
 
         body
@@ -422,7 +420,6 @@ mod tests {
         cfg.embedding_api_key = "test-key".to_string();
         cfg.embedding_model = "text-embedding-test".to_string();
         cfg.embedding_dimensions = 3;
-        cfg.embedding_send_dimensions = true;
 
         let provider = OpenAiEmbeddingProvider::new(&cfg).unwrap();
         let vectors = provider
@@ -454,7 +451,6 @@ mod tests {
         cfg.embedding_api_key = "test-key".to_string();
         cfg.embedding_model = "text-embedding-test".to_string();
         cfg.embedding_dimensions = 3;
-        cfg.embedding_send_dimensions = false;
 
         let provider = OpenAiEmbeddingProvider::new(&cfg).unwrap();
         let err = provider.embed_one("hello").await.unwrap_err();

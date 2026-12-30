@@ -7,7 +7,7 @@ use crate::models::{
 };
 use crate::services::ai::{complete_structured, AiCompletionRequest, AiMessage, AiProvider};
 use crate::services::chunk_indexing::ChunkIndexingService;
-use crate::services::embedding::EmbeddingProvider;
+use crate::services::embedding::{EMBEDDING_BATCH_SIZE, EmbeddingProvider};
 use crate::services::extractor::ContentExtractor;
 use crate::services::graph_rag::GraphRagService;
 use crate::services::notebook_context::NotebookContextService;
@@ -24,6 +24,8 @@ use surrealdb::types::RecordId;
 use uuid::Uuid;
 
 const SUMMARY_CHUNK_SIZE: usize = 50_000;
+const SUMMARY_MAX_CHUNKS: usize = 12;
+const SUMMARY_PARALLELISM: usize = 5;
 const STALE_JOB_MINUTES: i64 = 15;
 
 const SOURCE_SUMMARY_SYSTEM_PROMPT: &str = r#"You are an expert at distilling complex information into clear, concise summaries.
@@ -78,9 +80,6 @@ pub struct SourceJobService {
     ai: Arc<dyn AiProvider>,
     embedding: Arc<dyn EmbeddingProvider>,
     realtime: RealtimeService,
-    summary_parallelism: usize,
-    summary_max_chunks: usize,
-    embedding_batch_size: usize,
     graph_rag_enabled: bool,
 }
 
@@ -108,9 +107,6 @@ impl SourceJobService {
             ai,
             embedding,
             realtime,
-            summary_parallelism: config.jobs_summary_parallelism.max(1),
-            summary_max_chunks: config.jobs_summary_max_chunks,
-            embedding_batch_size: config.embedding_batch_size,
             graph_rag_enabled: config.graph_rag_enabled,
         }
     }
@@ -720,7 +716,7 @@ impl SourceJobService {
 
         let embedded = self
             .chunk_indexing
-            .embed_source_chunks(source_id, self.embedding.as_ref(), self.embedding_batch_size)
+            .embed_source_chunks(source_id, self.embedding.as_ref(), EMBEDDING_BATCH_SIZE)
             .await?;
 
         tracing::info!(
@@ -877,12 +873,12 @@ impl SourceJobService {
         }
 
         let all_chunks = split_char_chunks(content, SUMMARY_CHUNK_SIZE);
-        let chunks = select_uniform_chunks(&all_chunks, self.summary_max_chunks);
+        let chunks = select_uniform_chunks(&all_chunks, SUMMARY_MAX_CHUNKS);
         if chunks.len() == 1 {
             return self.call_summary_chat(&chunks[0]).await;
         }
 
-        let parallelism = self.summary_parallelism.min(chunks.len()).max(1);
+        let parallelism = SUMMARY_PARALLELISM.min(chunks.len()).max(1);
         let started_at = Instant::now();
         tracing::info!(
             "Summarizing {} characters: {} chunks, {} selected, parallelism {}",

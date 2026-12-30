@@ -5,6 +5,10 @@ use chrono::{DateTime, Utc};
 use rand::RngExt;
 use uuid::Uuid;
 
+const AUTH_REQUESTS_PER_WINDOW: i64 = 10;
+const CHAT_REQUESTS_PER_WINDOW: i64 = 30;
+const WINDOW_SECONDS: i64 = 60;
+
 #[derive(Clone)]
 pub struct RateLimitService {
     db: Db,
@@ -19,9 +23,9 @@ impl RateLimitService {
         Self {
             db,
             enabled: config.rate_limit_enabled,
-            auth_requests_per_window: config.rate_limit_auth,
-            chat_requests_per_window: config.rate_limit_chat,
-            window_seconds: config.rate_limit_window_seconds.max(1) as i64,
+            auth_requests_per_window: AUTH_REQUESTS_PER_WINDOW,
+            chat_requests_per_window: CHAT_REQUESTS_PER_WINDOW,
+            window_seconds: WINDOW_SECONDS,
         }
     }
 

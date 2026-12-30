@@ -1,10 +1,10 @@
-use crate::config::{AppConfig, DbAuthLevel, EmbeddingIndexType};
+use crate::config::{AppConfig, EmbeddingIndexType};
 use chrono::{DateTime, Utc};
 use rand::RngExt;
 use std::sync::Arc;
 use std::time::Duration;
 use surrealdb::engine::any::{self, Any};
-use surrealdb::opt::auth::{Database, Namespace, Root};
+use surrealdb::opt::auth::Root;
 use surrealdb::opt::Config;
 use surrealdb::types::{Array, Number, Object, RecordId, RecordIdKey, SurrealValue, ToSql, Value};
 use surrealdb::{IndexedResults, Surreal};
@@ -97,33 +97,11 @@ async fn connect_once(
         if !token.is_empty() {
             db.authenticate(token).await?;
         } else if !config.db_user.trim().is_empty() {
-            match config.db_auth_level {
-                DbAuthLevel::Root => {
-                    db.signin(Root {
-                        username: config.db_user.clone(),
-                        password: config.db_password.clone(),
-                    })
-                    .await?;
-                }
-                DbAuthLevel::Namespace => {
-                    db.signin(Namespace {
-                        namespace: config.db_namespace.clone(),
-                        username: config.db_user.clone(),
-                        password: config.db_password.clone(),
-                    })
-                    .await?;
-                }
-                DbAuthLevel::Database => {
-                    db.signin(Database {
-                        namespace: config.db_namespace.clone(),
-                        database: config.db_database.clone(),
-                        username: config.db_user.clone(),
-                        password: config.db_password.clone(),
-                    })
-                    .await?;
-                }
-                DbAuthLevel::None => {}
-            }
+            db.signin(Root {
+                username: config.db_user.clone(),
+                password: config.db_password.clone(),
+            })
+            .await?;
         }
     }
 
@@ -235,8 +213,7 @@ pub async fn ensure_vector_index(db: &Db, config: &AppConfig) -> anyhow::Result<
     if !config.is_embeddings_enabled() {
         return Ok(());
     }
-    ensure_vector_index_with_params(db, config.embedding_index_type, config.embedding_dimensions)
-        .await
+    ensure_vector_index_with_params(db, EmbeddingIndexType::Hnsw, config.embedding_dimensions).await
 }
 
 pub async fn ensure_vector_index_with_params(

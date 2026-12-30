@@ -65,12 +65,11 @@ impl AppState {
             token_service.clone(),
             email_sender.clone(),
             rate_limit.clone(),
-            &config,
         );
         let realtime = RealtimeService::new(realtime_publisher, &config);
         let chunk_indexing = ChunkIndexingService::new(db.clone());
         let retrieval = RetrievalService::new(db.clone(), embedding.clone());
-        let graph_rag = GraphRagService::new(db.clone(), ai.clone(), embedding.clone(), &config);
+        let graph_rag = GraphRagService::new(db.clone(), ai.clone(), embedding.clone());
         let notebook_context = NotebookContextService::new(db.clone(), retrieval.clone());
         let example_questions = ExampleQuestionService::new(notebook_context.clone(), ai.clone());
         let learning_memory = LearningMemoryService::new(db.clone(), realtime.clone());

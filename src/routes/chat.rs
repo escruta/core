@@ -334,7 +334,6 @@ async fn chat_sync(
         } else {
             None
         },
-        state.config.web_search_max_results,
         trace_recorder.clone(),
     );
 
@@ -740,7 +739,6 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
         } else {
             None
         },
-        state.config.web_search_max_results,
         trace_recorder.clone(),
     );
 

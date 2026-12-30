@@ -59,7 +59,7 @@ pub fn build_content_extractor(config: &AppConfig) -> anyhow::Result<Arc<dyn Con
     let url_extractor: Arc<dyn UrlExtractor> = Arc::new(tinyfish::TinyFishFetchClient::new(
         client,
         config.tinyfish_api_key.clone(),
-        config.tinyfish_fetch_url.clone(),
+        tinyfish::DEFAULT_FETCH_URL.to_string(),
     ));
 
     Ok(Arc::new(ServiceContentExtractor::new(url_extractor)))

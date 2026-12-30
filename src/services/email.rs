@@ -17,18 +17,13 @@ fn verification_email_parts(email: &str, code: &str) -> (&'static str, String, S
     (subject, text, html)
 }
 
-fn log_verification_code(log_verification_code: bool, email: &str, code: &str) {
-    if log_verification_code {
-        tracing::info!("Verification code for {}: {}", email, code);
-    } else {
-        tracing::debug!("Verification code for {}: {}", email, code);
-    }
+fn log_verification_code(email: &str, code: &str) {
+    tracing::debug!("Verification code for {}: {}", email, code);
 }
 
 pub struct WorkerEmailService {
     binding: Option<worker::SendEmail>,
     mail_from: String,
-    log_verification_code: bool,
 }
 
 impl WorkerEmailService {
@@ -43,7 +38,6 @@ impl WorkerEmailService {
         Ok(Self {
             binding,
             mail_from: config.mail_from.clone(),
-            log_verification_code: config.mail_log_code,
         })
     }
 }
@@ -53,17 +47,16 @@ impl EmailSender for WorkerEmailService {
     async fn send_verification_code(&self, email: &str, code: &str) -> AppResult<()> {
         let Some(binding) = self.binding.clone() else {
             tracing::info!(
-                "Cloudflare Email Service is not configured; verification code generated for {}",
-                email
+                "Cloudflare Email Service is not configured; verification code for {}: {}",
+                email,
+                code
             );
-            log_verification_code(self.log_verification_code, email, code);
             return Ok(());
         };
 
         let email = email.to_string();
         let code = code.to_string();
         let mail_from = self.mail_from.clone();
-        let log_code = self.log_verification_code;
 
         worker::send::SendFuture::new(async move {
             let (subject, text, html) = verification_email_parts(&email, &code);
@@ -79,14 +72,7 @@ impl EmailSender for WorkerEmailService {
                         email,
                         err
                     );
-                    tracing::debug!(
-                        "Verification code for {} after email failure: {}",
-                        email,
-                        code
-                    );
-                    if log_code {
-                        log_verification_code(log_code, &email, &code);
-                    }
+                    log_verification_code(&email, &code);
                     Err(AppError::Internal(anyhow::anyhow!(
                         "Failed to send verification email via Cloudflare Email Service: {err:?}"
                     )))

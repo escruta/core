@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, DEFAULT_DEV_INTERNAL_SECRET};
+use crate::config::{AppConfig, DEFAULT_DEV_INTERNAL_SECRET, EmbeddingIndexType};
 use crate::db;
 use crate::error::AppError;
 use crate::routes::build_router;
@@ -31,6 +31,9 @@ struct WorkerRuntime {
 
 static RUNTIME: OnceCell<WorkerRuntime> = OnceCell::const_new();
 static TRACING_INIT: Once = Once::new();
+
+// Queue trigger allows maxRetries = 3, so the initial delivery plus 3 retries = 4 attempts.
+const JOB_MAX_ATTEMPTS: u32 = 4;
 
 struct WasmEventVisitor {
     message: String,
@@ -129,11 +132,9 @@ async fn build_runtime(env: &Env) -> anyhow::Result<WorkerRuntime> {
     );
 
     let database = db::connect(&config).await?;
-    if config.db_auto_migrate {
-        db::run_migrations(&database).await?;
-        db::ensure_vector_index(&database, &config).await?;
-        worker::console_log!("SurrealDB schema migrations verified");
-    }
+    db::run_migrations(&database).await?;
+    db::ensure_vector_index(&database, &config).await?;
+    worker::console_log!("SurrealDB schema migrations verified");
 
     let ai = Arc::new(OpenAiProvider::new(&config)?);
     worker::console_log!(
@@ -149,7 +150,7 @@ async fn build_runtime(env: &Env) -> anyhow::Result<WorkerRuntime> {
             build_embeddings_url(&config.embedding_base_url),
             embedding.model_name(),
             embedding.dimensions(),
-            config.embedding_index_type.as_surql_str()
+            EmbeddingIndexType::Hnsw.as_surql_str()
         );
     } else {
         worker::console_log!(
@@ -285,7 +286,7 @@ pub async fn queue_handler(
         .await
         .map_err(|err| worker::Error::RustError(format!("Failed to initialize Worker: {err:#}")))?;
     let state = rt.state.clone();
-    let max_attempts = state.config.job_max_attempts.max(1);
+    let max_attempts = JOB_MAX_ATTEMPTS;
 
     for raw in batch.raw_iter() {
         let parsed: Result<QueueJobMessage, _> = serde_wasm_bindgen::from_value(raw.body());

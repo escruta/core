@@ -31,6 +31,7 @@ const MAX_SURROUNDING_WINDOW: i32 = 4;
 const MAX_LIST_SOURCES: usize = 50;
 const MAX_EXACT_PHRASE_LENGTH: usize = 200;
 const MAX_WEB_SEARCH_QUERY_LENGTH: usize = 1_000;
+const DEFAULT_WEB_SEARCH_MAX_RESULTS: usize = 5;
 const MAX_FETCHED_WEB_PAGE_CHARS: usize = 24_000;
 
 pub struct NotebookAgentToolset {
@@ -46,7 +47,6 @@ pub struct NotebookAgentToolset {
     learning_memory: LearningMemoryService,
     extractor: Arc<dyn ContentExtractor>,
     web_search: Option<Arc<dyn WebSearchService>>,
-    web_search_max_results: usize,
     trace_recorder: AgentTraceRecorder,
     collected_order: Mutex<Vec<String>>,
     collected_docs: Mutex<HashMap<String, RetrievedDocument>>,
@@ -67,7 +67,6 @@ impl NotebookAgentToolset {
         learning_memory: LearningMemoryService,
         extractor: Arc<dyn ContentExtractor>,
         web_search: Option<Arc<dyn WebSearchService>>,
-        web_search_max_results: usize,
         trace_recorder: AgentTraceRecorder,
     ) -> Self {
         Self {
@@ -83,7 +82,6 @@ impl NotebookAgentToolset {
             learning_memory,
             extractor,
             web_search,
-            web_search_max_results: web_search_max_results.clamp(1, 10),
             trace_recorder,
             collected_order: Mutex::new(Vec::new()),
             collected_docs: Mutex::new(HashMap::new()),
@@ -1359,7 +1357,7 @@ impl NotebookAgentToolset {
             return "Web search is not configured for this deployment.".to_string();
         };
 
-        let ceiling = self.web_search_max_results.clamp(1, 10) as i32;
+        let ceiling = DEFAULT_WEB_SEARCH_MAX_RESULTS as i32;
         let limit = max_results.unwrap_or(ceiling).clamp(1, ceiling) as usize;
         let clean_rationale = clean_text(rationale);
 

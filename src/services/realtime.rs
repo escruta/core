@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
+const WS_TICKET_TTL_SECONDS: u64 = 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RealtimeEnvelope {
@@ -115,7 +117,6 @@ impl RealtimePublisher for WorkerRealtimePublisher {
 pub struct RealtimeService {
     publisher: std::sync::Arc<dyn RealtimePublisher>,
     ticket_secret: String,
-    ticket_ttl_seconds: u64,
 }
 
 impl RealtimeService {
@@ -123,7 +124,6 @@ impl RealtimeService {
         Self {
             publisher,
             ticket_secret: config.internal_secret.clone(),
-            ticket_ttl_seconds: config.ws_ticket_ttl_seconds,
         }
     }
 
@@ -136,12 +136,12 @@ impl RealtimeService {
     }
 
     pub fn issue_ws_ticket(&self, user_id: Uuid) -> WsTicketResponse {
-        let exp = Utc::now().timestamp() + self.ticket_ttl_seconds as i64;
+        let exp = Utc::now().timestamp() + WS_TICKET_TTL_SECONDS as i64;
         let payload = format!("{user_id}.{exp}");
         let signature = sign_hmac_hex(&self.ticket_secret, &payload);
         WsTicketResponse {
             ticket: format!("{payload}.{signature}"),
-            expires_in_seconds: self.ticket_ttl_seconds,
+            expires_in_seconds: WS_TICKET_TTL_SECONDS,
             ws_path: "/api/notifications/ws".to_string(),
         }
     }
@@ -210,7 +210,6 @@ mod tests {
     fn signs_and_verifies_ws_ticket() {
         let mut cfg = AppConfig::from_lookup(|_| None);
         cfg.internal_secret = "super-secret-key".to_string();
-        cfg.ws_ticket_ttl_seconds = 60;
 
         let svc = RealtimeService::new(std::sync::Arc::new(DummyPublisher), &cfg);
         let uid = Uuid::new_v4();

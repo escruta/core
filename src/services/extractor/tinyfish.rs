@@ -7,7 +7,7 @@ use crate::services::service_http::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-const DEFAULT_FETCH_URL: &str = "https://api.fetch.tinyfish.ai";
+pub(super) const DEFAULT_FETCH_URL: &str = "https://api.fetch.tinyfish.ai";
 const TINYFISH_PER_URL_TIMEOUT_MS: u64 = 110_000;
 
 #[derive(Clone)]

@@ -61,9 +61,6 @@ pub trait WebSearchService: Send + Sync {
 }
 
 pub fn build_web_search_service(config: &AppConfig) -> Option<Arc<dyn WebSearchService>> {
-    if !config.web_search_enabled {
-        return None;
-    }
     if config.tinyfish_api_key.trim().is_empty() {
         tracing::warn!("Web search disabled: ESCRUTA_TINYFISH_API_KEY is not configured");
         return None;
@@ -80,9 +77,7 @@ pub fn build_web_search_service(config: &AppConfig) -> Option<Arc<dyn WebSearchS
     Some(Arc::new(TinyFishWebSearch::new(
         client,
         config.tinyfish_api_key.clone(),
-        config.tinyfish_search_url.clone(),
-        config.web_search_location.clone(),
-        config.web_search_language.clone(),
+        DEFAULT_TINYFISH_SEARCH_URL.to_string(),
     )))
 }
 
@@ -90,18 +85,10 @@ pub struct TinyFishWebSearch {
     client: reqwest::Client,
     api_key: String,
     search_url: String,
-    location: String,
-    language: String,
 }
 
 impl TinyFishWebSearch {
-    pub fn new(
-        client: reqwest::Client,
-        api_key: String,
-        search_url: String,
-        location: String,
-        language: String,
-    ) -> Self {
+    pub fn new(client: reqwest::Client, api_key: String, search_url: String) -> Self {
         let search_url = if search_url.trim().is_empty() {
             DEFAULT_TINYFISH_SEARCH_URL.to_string()
         } else {
@@ -111,8 +98,6 @@ impl TinyFishWebSearch {
             client,
             api_key,
             search_url,
-            location: location.trim().to_string(),
-            language: language.trim().to_string(),
         }
     }
 
@@ -187,13 +172,6 @@ impl TinyFishWebSearch {
         if let Some(purpose) = purpose.map(str::trim).filter(|value| !value.is_empty()) {
             params.push(("purpose", purpose));
         }
-        if !self.location.is_empty() {
-            params.push(("location", &self.location));
-        }
-        if !self.language.is_empty() {
-            params.push(("language", &self.language));
-        }
-
         let response = self
             .client
             .get(&self.search_url)
@@ -335,8 +313,6 @@ mod tests {
             reqwest::Client::new(),
             "tf-test-key".to_string(),
             url,
-            "ES".to_string(),
-            "es".to_string(),
         );
 
         let results = service
@@ -360,14 +336,8 @@ mod tests {
             cap.query_params.get("purpose").map(String::as_str),
             Some("find docs")
         );
-        assert_eq!(
-            cap.query_params.get("location").map(String::as_str),
-            Some("ES")
-        );
-        assert_eq!(
-            cap.query_params.get("language").map(String::as_str),
-            Some("es")
-        );
+        assert!(!cap.query_params.contains_key("location"));
+        assert!(!cap.query_params.contains_key("language"));
     }
 
     #[tokio::test]
@@ -391,8 +361,6 @@ mod tests {
             reqwest::Client::new(),
             "tf-test-key".to_string(),
             format!("http://{addr}/search"),
-            String::new(),
-            String::new(),
         );
         let err = service
             .search("query", 3, None)
