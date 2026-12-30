@@ -651,7 +651,7 @@ impl ToolsGenerationService {
     }
 
     /// Marks a non-terminal tool generation job as FAILED when the Queue consumer
-    /// exhausts retries due to container/network timeouts or crashes.
+    /// exhausts retries due to Worker/network timeouts or crashes.
     pub async fn fail_job(&self, job_id: Uuid, reason: &str) {
         let res = self
             .db

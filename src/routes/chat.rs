@@ -693,7 +693,7 @@ async fn execute_stream_chat(
         &json!({ "conversationId": params.conversation_id }),
     );
 
-    tokio::spawn(async move {
+    crate::runtime::spawn(async move {
         run_stream_task(state, params, sink).await;
     });
 

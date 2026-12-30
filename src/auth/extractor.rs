@@ -4,13 +4,12 @@ use crate::models::{DbUser, UserRow};
 use crate::services::is_user_notebook_owner;
 use crate::state::AppState;
 use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::Json;
 use serde::de::DeserializeOwned;
-use std::net::SocketAddr;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -83,9 +82,12 @@ where
             .map(ToString::to_string)
             .or_else(|| {
                 parts
-                    .extensions
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ci| ci.0.ip().to_string())
+                    .headers
+                    .get("cf-connecting-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
             })
             .unwrap_or_else(|| "unknown".to_string());
 

@@ -1,8 +1,10 @@
 import { defineWranglerConfig } from "wrangler/experimental-config";
 
+// Tooling-only config. `cf` delegates Rust Worker build/dev to Wrangler, which
+// runs the custom Rust build before bundling `build/index.js` + Wasm.
 export default defineWranglerConfig({
-  uploadSourceMaps: true,
-  types: {
-    generate: true,
+  build: {
+    command: "worker-build --release",
+    watchDir: "src",
   },
 });

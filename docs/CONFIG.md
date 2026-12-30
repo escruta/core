@@ -1,23 +1,21 @@
 # Configuration
 
-## Worker / Container variables (`cloudflare.config.ts` & secrets)
+## Worker variables (`cloudflare.config.ts` & secrets)
+
+Runtime defaults are declared in `cloudflare.config.ts` (`bindings.text(...)`), and sensitive values are set as Cloudflare secrets (`cf workers secrets update <NAME> --worker escruta-core --type secret_text`) or `.dev.vars` locally for `cf dev`. Cloudflare loads `.dev.vars` automatically.
 
 | Variable                                      | Description                                                                                       | Default                                    |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `ESCRUTA_INTERNAL_SECRET`                     | Shared secret authenticating Worker ↔ Container internal routes and HMAC-SHA256 WebSocket tickets | (Required in prod)                         |
-| `ESCRUTA_CONTAINER_POOL_SIZE`                 | Number of stateless API container Durable Objects in the production routing pool                  | `3`                                        |
-| `ESCRUTA_JOB_CONTAINER_POOL_SIZE`             | Number of dedicated job container Durable Objects for Cloudflare Queue workers in production      | `2`                                        |
-| `ESCRUTA_CONTAINER_INSTANCE_TYPE`             | Cloudflare Container instance (`lite`, `basic`, `standard-1`..`standard-4`)                       | `basic`                                    |
-| `ESCRUTA_CONTAINER_INACTIVITY_MS`             | Scale-to-zero inactivity timeout in milliseconds                                                  | `300000` (5m)                              |
+| `ESCRUTA_INTERNAL_SECRET`                     | Shared secret authenticating internal routes and signing HMAC-SHA256 WebSocket tickets            | (Required in prod)                         |
 | `ESCRUTA_JOB_MAX_ATTEMPTS`                    | Total queue delivery attempts (`1 + maxRetries`)                                                  | `4`                                        |
-| `ESCRUTA_DB_URL`                              | SurrealDB 4 / SurrealDB Earth URL (`https://`, `http://`, `wss://`, `ws://`)                      | `http://localhost:8000`                    |
+| `ESCRUTA_DB_URL`                              | SurrealDB 4 / SurrealDB Earth URL (`https://`, `http://`, `wss://`, `ws://`; WS mapped to HTTP(S) on Workers) | `http://localhost:8000`          |
 | `ESCRUTA_DB_NAMESPACE`                        | SurrealDB namespace                                                                               | `main`                                     |
 | `ESCRUTA_DB_DATABASE`                         | SurrealDB database                                                                                | `main`                                     |
 | `ESCRUTA_DB_USER`                             | SurrealDB username (ignored when `ESCRUTA_DB_TOKEN` is set)                                       | `root`                                     |
 | `ESCRUTA_DB_PASSWORD`                         | SurrealDB password                                                                                | `root`                                     |
 | `ESCRUTA_DB_TOKEN`                            | Optional SurrealDB JWT/Bearer token                                                               |                                            |
 | `ESCRUTA_DB_AUTH_LEVEL`                       | Auth scope (`root`, `namespace`, `database`, `none`)                                              | `root`                                     |
-| `ESCRUTA_DB_AUTO_MIGRATE`                     | Run embedded migrations on startup (set `false` if using `escruta-core migrate` in CI)            | `true`                                     |
+| `ESCRUTA_DB_AUTO_MIGRATE`                     | Run embedded migrations on isolate initialization (set `false` if using `escruta-core migrate` in CI) | `true`                              |
 | `ESCRUTA_AI_BASE_URL`                         | OpenAI-compatible AI provider base URL                                                            | (Required)                                 |
 | `ESCRUTA_AI_API_KEY`                          | AI provider API key                                                                               | (Required)                                 |
 | `ESCRUTA_AI_MODEL`                            | Chat/generation model ID                                                                          | (Required)                                 |
@@ -30,9 +28,7 @@
 | `ESCRUTA_EMBEDDING_INDEX_TYPE`                | SurrealDB 4 vector index type (`HNSW` or `DISKANN`)                                               | `HNSW`                                     |
 | `ESCRUTA_EMBEDDING_BATCH_SIZE`                | Chunks per `/v1/embeddings` batch request (`1..=256`)                                             | `64`                                       |
 | `ESCRUTA_MAIL_FROM`                           | Sender address configured in Cloudflare Email Service                                             | `noreply@escruta.com`                      |
-| `ESCRUTA_MAIL_LOG_CODE`                       | Log verification code at INFO when email transport is unconfigured                                | `true` (`false` in `cloudflare.config.ts`) |
-| `ESCRUTA_CF_ACCOUNT_ID`                       | Optional Cloudflare Account ID for Email Service REST API (standalone mode)                       |                                            |
-| `ESCRUTA_CF_API_TOKEN`                        | Optional Cloudflare API token for Email Service REST API (standalone mode)                        |                                            |
+| `ESCRUTA_MAIL_LOG_CODE`                       | Log verification code at INFO when no email transport is configured                               | `true` (`false` in `cloudflare.config.ts`) |
 | `ESCRUTA_WS_TICKET_TTL_SECONDS`               | Short-lived WebSocket auth ticket lifetime (seconds)                                              | `60`                                       |
 | `ESCRUTA_SESSION_EXPIRATION_SECONDS`          | Access token expiration interval (seconds)                                                        | `3600`                                     |
 | `ESCRUTA_AUTH_CODE_LENGTH`                    | Email OTP length (digits)                                                                         | `6`                                        |
@@ -55,5 +51,14 @@
 | `ESCRUTA_WEB_SEARCH_MAX_RESULTS`              | Maximum web results returned per search (`1..=10`)                                                | `5`                                        |
 | `ESCRUTA_WEB_SEARCH_LOCATION`                 | Optional TinySearch country hint (e.g. `ES`, `US`)                                                |                                            |
 | `ESCRUTA_WEB_SEARCH_LANGUAGE`                 | Optional TinySearch language hint (e.g. `es`, `en`)                                               |                                            |
-| `ESCRUTA_LOG_FORMAT`                          | Log format (`json` in Containers, `pretty` locally)                                               | `pretty`                                   |
 | `RUST_LOG`                                    | Tracing filter (`info`, `escruta_core=debug`, etc.)                                               | `info`                                     |
+
+## Worker bindings (`cloudflare.config.ts`)
+
+| Binding            | Type                | Purpose                                                              |
+| ------------------ | ------------------- | -------------------------------------------------------------------- |
+| `UPLOADS`          | R2 Bucket           | Temporary storage for uploaded source files (deleted after indexing) |
+| `JOBS_QUEUE`       | Queue Producer      | Enqueues background source/tool jobs                                 |
+| `escruta-jobs`     | Queue Consumer      | Runs `#[event(queue)]` in the Rust Worker directly                   |
+| `USER_REALTIME_HUB`| Durable Object      | Per-user WebSocket Hibernation notification hub                      |
+| `EMAIL`            | Send Email binding  | Verification OTP emails via Cloudflare Email Service                 |

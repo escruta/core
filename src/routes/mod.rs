@@ -21,12 +21,11 @@ use crate::error::AppError;
 use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
 use axum::Router;
-use tower_http::trace::TraceLayer;
 
 const MAX_BODY_SIZE_BYTES: usize = 50 * 1024 * 1024; // 50MB
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .merge(index::router())
         .merge(actuator::public_router())
         .merge(internal::router())
@@ -46,7 +45,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(learning_memory::router())
         .merge(notifications::router())
         .fallback(|| async { AppError::NotFound(None) })
-        .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES));
+    router.with_state(state)
 }

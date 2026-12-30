@@ -1,7 +1,7 @@
 # Cloudflare local development secrets (.dev.vars)
 # Copy to `.dev.vars` for `pnpm dev` (`cf dev`).
-# In production, set these using `cf workers secrets update <NAME> --worker escruta-core`
-# or pass `--secrets-file` to `cf deploy`.
+# In production, set these using
+# `pnpm exec cf workers secrets update <NAME> --worker escruta-core --type secret_text`.
 
 ESCRUTA_INTERNAL_SECRET=replace-with-a-random-32-byte-secret
 ESCRUTA_DB_URL=https://<instance-id>.surrealdb.earth
@@ -17,7 +17,7 @@ ESCRUTA_AI_MODEL=gpt-4o-mini
 # ESCRUTA_AI_SESSION_HEADER=
 # ESCRUTA_AI_SESSION_ID=
 
-# OpenAI-compatible embeddings for native SurrealDB 4 hybrid search (BM25 + vector + RRF) and GraphRAG:
+# OpenAI-compatible embeddings for SurrealDB 4 hybrid search (BM25 + vector + RRF) and GraphRAG:
 ESCRUTA_EMBEDDING_MODEL=text-embedding-3-small
 # ESCRUTA_EMBEDDING_BASE_URL=https://api.openai.com/v1
 # ESCRUTA_EMBEDDING_API_KEY=sk-...
@@ -26,7 +26,7 @@ ESCRUTA_EMBEDDING_MODEL=text-embedding-3-small
 # ESCRUTA_EMBEDDING_BATCH_SIZE=64
 
 # Content extraction & web search (TinyFish TinyFetch for URLs, TinySearch for web search;
-# uploaded PDF/Office/CSV/HTML files are parsed locally)
+# uploaded PDF/Office/CSV/HTML files are parsed locally in Rust)
 # TinyFish powers TinyFetch (URL -> Markdown) and TinySearch (web search) with generous free tiers:
 ESCRUTA_TINYFISH_API_KEY=tf-...
 # Web search tools are hidden when the key is missing

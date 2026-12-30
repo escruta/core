@@ -4,10 +4,11 @@
 .env.*
 !.env.example
 
-### Cloudflare ###
+### Cloudflare / Workers ###
 .cloudflare/
 .mf/
 .wrangler/
+/build/
 .dev.vars*
 !.dev.vars.example
 worker-configuration.d.ts

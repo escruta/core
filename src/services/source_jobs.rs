@@ -14,13 +14,13 @@ use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
 use crate::services::realtime::RealtimeService;
 use crate::services::storage::BlobStorage;
+use crate::runtime::Instant;
 use crate::services::touch_notebook_last_activity;
 use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures::stream::{self, StreamExt};
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Instant;
 use surrealdb::types::RecordId;
 use uuid::Uuid;
 
@@ -518,7 +518,7 @@ impl SourceJobService {
     }
 
     /// Marks a non-terminal source job as FAILED when the Queue consumer exhausts
-    /// retries due to container/network timeouts or crashes.
+    /// retries due to Worker/network timeouts or crashes.
     pub async fn fail_job(&self, job_id: Uuid, reason: &str) {
         let res = self
             .db

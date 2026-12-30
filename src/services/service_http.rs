@@ -1,8 +1,24 @@
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
+use std::time::Duration;
 use url::Url;
 
-/// Ensures a provider API key is configured before issuing a paid network request.
+/// Builds a Workers `fetch`-backed HTTP client; callers apply per-request timeouts.
+pub(crate) fn build_http_client(
+    user_agent: Option<&str>,
+    connect_timeout: Option<Duration>,
+    timeout: Option<Duration>,
+) -> anyhow::Result<reqwest::Client> {
+    let _ = (connect_timeout, timeout);
+    let mut builder = reqwest::Client::builder();
+
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+
+    Ok(builder.build()?)
+}
+
 pub(crate) fn ensure_api_key(api_key: &str, env_name: &str, service: &str) -> AppResult<()> {
     if api_key.trim().is_empty() {
         return Err(AppError::Internal(anyhow::anyhow!(
@@ -12,7 +28,6 @@ pub(crate) fn ensure_api_key(api_key: &str, env_name: &str, service: &str) -> Ap
     Ok(())
 }
 
-/// Validates and normalizes an HTTP(S) URL before handing it to an external extraction service.
 pub(crate) fn validate_http_url(raw_url: &str) -> AppResult<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -33,7 +48,6 @@ pub(crate) fn validate_http_url(raw_url: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Collapses whitespace, rejects generic/empty titles, and truncates to 200 characters.
 pub(crate) fn normalize_title(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -52,7 +66,6 @@ pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
     out
 }
 
-/// Builds an error from a non-2xx provider response, preserving the provider's JSON error message.
 pub(crate) fn http_error(service: &str, status: reqwest::StatusCode, body: &str) -> AppError {
     let detail = serde_json::from_str::<Value>(body)
         .ok()

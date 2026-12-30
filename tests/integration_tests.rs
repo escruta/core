@@ -18,8 +18,8 @@ use escruta_core::services::email::EmailSender;
 use escruta_core::services::embedding::{EmbeddingProvider, NoopEmbeddingProvider};
 use escruta_core::services::extractor::ContentExtractor;
 use escruta_core::services::queue::{JobQueue, QueueJobKind, QueueJobMessage};
-use escruta_core::services::realtime::{LocalWsRealtimeHub, RealtimePublisher};
-use escruta_core::services::storage::{MemoryBlobStorage, INTERNAL_SECRET_HEADER};
+use escruta_core::services::realtime::RealtimePublisher;
+use escruta_core::services::storage::{BlobStorage, INTERNAL_SECRET_HEADER};
 use escruta_core::services::web_search::{WebSearchResult, WebSearchService};
 use escruta_core::state::AppState;
 use http_body_util::BodyExt;
@@ -306,7 +306,6 @@ impl EmbeddingProvider for MockEmbeddingProvider {
 #[derive(Default)]
 struct RecordingRealtimePublisher {
     events: Mutex<Vec<(Uuid, String, Value)>>,
-    hub: LocalWsRealtimeHub,
 }
 
 impl RecordingRealtimePublisher {
@@ -320,8 +319,48 @@ impl RealtimePublisher for RecordingRealtimePublisher {
     async fn publish(&self, user_id: Uuid, event_name: &str, data: Value) {
         self.events
             .lock()
-            .push((user_id, event_name.to_string(), data.clone()));
-        self.hub.publish(user_id, event_name, data).await;
+            .push((user_id, event_name.to_string(), data));
+    }
+}
+
+#[derive(Default)]
+struct TestBlobStorage {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl TestBlobStorage {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.objects.lock().len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.objects.lock().is_empty()
+    }
+}
+
+#[async_trait]
+impl BlobStorage for TestBlobStorage {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        _content_type: Option<&str>,
+    ) -> AppResult<()> {
+        self.objects.lock().insert(key.to_string(), data.to_vec());
+        Ok(())
+    }
+
+    async fn get(&self, key: &str) -> AppResult<Option<Vec<u8>>> {
+        Ok(self.objects.lock().get(key).cloned())
+    }
+
+    async fn delete(&self, key: &str) -> AppResult<()> {
+        self.objects.lock().remove(key);
+        Ok(())
     }
 }
 
@@ -373,7 +412,7 @@ struct TestEnv {
     email: Arc<MockEmailSender>,
     ai: Arc<MockAiProvider>,
     extractor: Arc<MockContentExtractor>,
-    blobs: Arc<MemoryBlobStorage>,
+    blobs: Arc<TestBlobStorage>,
     queue: Arc<RecordingJobQueue>,
     realtime: Arc<RecordingRealtimePublisher>,
 }
@@ -426,11 +465,11 @@ async fn setup_test_env_inner(
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .try_init();
-    let mut config = AppConfig::from_env();
+    let mut config = AppConfig::from_lookup(|_| None);
     let default_url = if cfg!(feature = "embedded") {
         "mem://"
     } else {
-        "ws://127.0.0.1:8000"
+        "http://127.0.0.1:8000"
     };
     config.db_url = std::env::var("ESCRUTA_TEST_DB_URL")
         .ok()
@@ -472,7 +511,7 @@ async fn setup_test_env_inner(
     let ai = Arc::new(MockAiProvider::default());
     let extractor = Arc::new(MockContentExtractor::default());
     let email = Arc::new(MockEmailSender::default());
-    let blobs = Arc::new(MemoryBlobStorage::new());
+    let blobs = Arc::new(TestBlobStorage::new());
     let realtime = Arc::new(RecordingRealtimePublisher::default());
 
     let (queue, maybe_rx) = if auto_consume_queue {
@@ -488,7 +527,6 @@ async fn setup_test_env_inner(
         blobs.clone(),
         queue.clone(),
         realtime.clone(),
-        Some(realtime.hub.clone()),
         ai.clone(),
         embedding,
         extractor.clone(),

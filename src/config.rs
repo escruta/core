@@ -1,4 +1,3 @@
-use std::env;
 use url::Url;
 
 pub const DEFAULT_DEV_INTERNAL_SECRET: &str = "escruta-dev-internal-secret";
@@ -46,8 +45,6 @@ impl EmbeddingIndexType {
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-    pub port: u16,
-    pub log_format: String,
     pub db_url: String,
     pub db_namespace: String,
     pub db_database: String,
@@ -56,17 +53,7 @@ pub struct AppConfig {
     pub db_token: String,
     pub db_auth_level: DbAuthLevel,
     pub db_auto_migrate: bool,
-    /// Base URL for the Cloudflare Worker bindings gateway (e.g. `http://bindings.internal`).
-    /// When empty, Escruta Core runs in standalone local-development mode (in-memory blob
-    /// storage, local in-process queue consumer, and direct Axum WebSockets).
-    pub bindings_url: String,
-    /// Optional local-dev fallback URL (`http://host.docker.internal:<port>/_bindings`)
-    /// used automatically on Docker Desktop where `host.docker.internal` reaches local `workerd`.
-    pub dev_host_bindings_url: String,
-    /// Optional local-dev fallback DB URL (`http://host.docker.internal:<port>`)
-    /// used automatically on Docker Desktop to reach host SurrealDB 4.
-    pub dev_host_db_url: String,
-    /// Shared secret used to authenticate Worker <-> Container internal calls and sign
+    /// Shared secret used to authenticate internal job routes and sign
     /// short-lived WebSocket connection tickets.
     pub internal_secret: String,
     pub ws_ticket_ttl_seconds: u64,
@@ -98,11 +85,6 @@ pub struct AppConfig {
     pub mail_from: String,
     /// Log verification code at INFO level when no email transport is configured.
     pub mail_log_code: bool,
-    /// Optional Cloudflare Email Service REST API credentials for standalone deployments
-    /// outside Cloudflare Workers/Containers.
-    pub cf_account_id: String,
-    pub cf_api_token: String,
-    pub cf_email_api_base_url: String,
     pub jobs_summary_parallelism: usize,
     pub jobs_summary_max_chunks: usize,
     /// Enable automatic background Knowledge Graph extraction & GraphRAG tools.
@@ -125,15 +107,43 @@ pub struct AppConfig {
     /// Optional country/language hints forwarded to TinyFish TinySearch.
     pub web_search_location: String,
     pub web_search_language: String,
+    /// Maximum queue delivery attempts (`1 + maxRetries`) before a job is marked FAILED.
+    pub job_max_attempts: u32,
 }
 
 impl AppConfig {
-    pub fn from_env() -> Self {
-        let port = env_u16("ESCRUTA_PORT")
-            .or_else(|| env_u16("PORT"))
-            .unwrap_or(8787);
+    /// Loads configuration from an arbitrary key/value source (e.g. the Worker `Env`).
+    pub fn from_lookup<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env_string = |key: &str, default: &str| get(key).unwrap_or_else(|| default.into());
+        let env_parse = |key: &str| -> Option<String> { get(key).map(|v| v.trim().to_string()) };
+        let env_u64 = |key: &str, default: u64| {
+            env_parse(key)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let env_i64 = |key: &str, default: i64| {
+            env_parse(key)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(default)
+        };
+        let env_usize = |key: &str, default: usize| {
+            env_parse(key)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(default)
+        };
+        let env_bool = |key: &str, default: bool| {
+            env_parse(key)
+                .and_then(|v| match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(default)
+        };
 
-        let bindings_url = env_string("ESCRUTA_BINDINGS_URL", "").trim().to_string();
         let internal_secret = env_string("ESCRUTA_INTERNAL_SECRET", "")
             .trim()
             .to_string();
@@ -151,13 +161,10 @@ impl AppConfig {
         let embedding_api_key_raw = env_string("ESCRUTA_EMBEDDING_API_KEY", "")
             .trim()
             .to_string();
-        let embedding_dimensions_raw = env::var("ESCRUTA_EMBEDDING_DIMENSIONS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok());
+        let embedding_dimensions_raw = env_parse("ESCRUTA_EMBEDDING_DIMENSIONS")
+            .and_then(|v| v.parse::<usize>().ok());
 
         Self {
-            port,
-            log_format: env_string("ESCRUTA_LOG_FORMAT", "pretty"),
             db_url: env_string("ESCRUTA_DB_URL", "http://localhost:8000"),
             db_namespace: env_string("ESCRUTA_DB_NAMESPACE", "main"),
             db_database: env_string("ESCRUTA_DB_DATABASE", "main"),
@@ -166,11 +173,6 @@ impl AppConfig {
             db_token: env_string("ESCRUTA_DB_TOKEN", ""),
             db_auth_level: DbAuthLevel::parse(&env_string("ESCRUTA_DB_AUTH_LEVEL", "root")),
             db_auto_migrate: env_bool("ESCRUTA_DB_AUTO_MIGRATE", true),
-            bindings_url,
-            dev_host_bindings_url: env_string("ESCRUTA_DEV_HOST_BINDINGS_URL", "")
-                .trim()
-                .to_string(),
-            dev_host_db_url: env_string("ESCRUTA_DEV_HOST_DB_URL", "").trim().to_string(),
             internal_secret: resolved_secret,
             ws_ticket_ttl_seconds: env_u64("ESCRUTA_WS_TICKET_TTL_SECONDS", 60).clamp(10, 600),
             embedding_base_url: if embedding_base_url_raw.is_empty() {
@@ -206,12 +208,6 @@ impl AppConfig {
             ),
             mail_from: env_string("ESCRUTA_MAIL_FROM", "noreply@escruta.com"),
             mail_log_code: env_bool("ESCRUTA_MAIL_LOG_CODE", true),
-            cf_account_id: env_string("ESCRUTA_CF_ACCOUNT_ID", "").trim().to_string(),
-            cf_api_token: env_string("ESCRUTA_CF_API_TOKEN", "").trim().to_string(),
-            cf_email_api_base_url: env_string(
-                "ESCRUTA_CF_EMAIL_API_BASE_URL",
-                "https://api.cloudflare.com/client/v4",
-            ),
             jobs_summary_parallelism: env_usize("ESCRUTA_JOBS_SUMMARY_PARALLELISM", 5).max(1),
             jobs_summary_max_chunks: env_usize("ESCRUTA_JOBS_SUMMARY_MAX_CHUNKS", 12),
             graph_rag_enabled: env_bool("ESCRUTA_GRAPH_RAG_ENABLED", true),
@@ -244,12 +240,8 @@ impl AppConfig {
             web_search_language: env_string("ESCRUTA_WEB_SEARCH_LANGUAGE", "")
                 .trim()
                 .to_string(),
+            job_max_attempts: env_usize("ESCRUTA_JOB_MAX_ATTEMPTS", 4).clamp(1, 100) as u32,
         }
-    }
-
-    /// Returns `true` when running behind the Cloudflare Worker bindings gateway.
-    pub fn is_cloudflare_serverless(&self) -> bool {
-        !self.bindings_url.trim().is_empty()
     }
 
     /// Returns `true` when an OpenAI-compatible embedding model is configured.
@@ -289,7 +281,7 @@ pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
         trimmed.to_string()
     } else {
         // Bare hostnames like `<instance-id>.surrealdb.earth` default to stateless HTTPS RPC
-        // so serverless containers never hold idle persistent sockets open.
+        // so serverless Workers never hold idle persistent sockets open.
         format!("https://{trimmed}")
     };
 
@@ -309,46 +301,6 @@ pub fn normalize_surreal_url(raw: &str) -> anyhow::Result<String> {
 
     let out = parsed.to_string();
     Ok(out.trim_end_matches('/').to_string())
-}
-
-fn env_string(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-fn env_u16(key: &str) -> Option<u16> {
-    env::var(key).ok()?.trim().parse().ok()
-}
-
-fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_i64(key: &str, default: i64) -> i64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_usize(key: &str, default: usize) -> usize {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
-    env::var(key)
-        .ok()
-        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => Some(true),
-            "false" | "0" | "no" => Some(false),
-            _ => None,
-        })
-        .unwrap_or(default)
 }
 
 #[cfg(test)]

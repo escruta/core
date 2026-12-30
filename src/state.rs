@@ -13,7 +13,7 @@ use crate::services::learning_memory::LearningMemoryService;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::JobQueue;
 use crate::services::rate_limit::RateLimitService;
-use crate::services::realtime::{LocalWsRealtimeHub, RealtimePublisher, RealtimeService};
+use crate::services::realtime::{RealtimePublisher, RealtimeService};
 use crate::services::retrieval::RetrievalService;
 use crate::services::source_jobs::SourceJobService;
 use crate::services::storage::BlobStorage;
@@ -56,7 +56,6 @@ impl AppState {
         blob_storage: Arc<dyn BlobStorage>,
         job_queue: Arc<dyn JobQueue>,
         realtime_publisher: Arc<dyn RealtimePublisher>,
-        local_ws_hub: Option<LocalWsRealtimeHub>,
         ai: Arc<dyn AiProvider>,
         embedding: Arc<dyn EmbeddingProvider>,
         extractor: Arc<dyn ContentExtractor>,
@@ -71,7 +70,7 @@ impl AppState {
             rate_limit.clone(),
             &config,
         );
-        let realtime = RealtimeService::new(realtime_publisher, local_ws_hub, &config);
+        let realtime = RealtimeService::new(realtime_publisher, &config);
         let chunk_indexing = ChunkIndexingService::new(db.clone());
         let retrieval = RetrievalService::new(db.clone(), embedding.clone());
         let graph_rag = GraphRagService::new(db.clone(), ai.clone(), embedding.clone(), &config);

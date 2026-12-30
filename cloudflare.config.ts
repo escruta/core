@@ -1,52 +1,30 @@
-import { bindings, defineConfig, defineContainer, exports, triggers } from "cf/config";
-
-import type { QueueJobMessage } from "./worker/src/env.ts";
-import * as entrypoint from "./worker/src/index.ts" with { type: "cf-worker" };
-
-const coreContainer = defineContainer({
-  name: "escruta-core-container",
-  schedulingPolicy: "durable-object",
-  images: {
-    base: {
-      dockerfile: "./Dockerfile",
-      buildContext: ".",
-    },
-  },
-  observability: {
-    enabled: true,
-  },
-});
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 export default defineConfig({
   worker: {
     name: "escruta-core",
-    entrypoint,
     compatibilityDate: "2026-12-02",
+    // Path string (not an import) so the config loads before `worker-build` has
+    // generated build/index.js on a clean checkout.
+    entrypoint: "./build/index.js",
     observability: {
       enabled: true,
     },
-    exports: {
-      CoreContainer: exports.durableObject({
-        storage: "sqlite",
-        container: coreContainer,
-      }),
-      UserRealtimeHub: exports.durableObject({
-        storage: "sqlite",
-      }),
+    limits: {
+      cpuMs: 300000,
     },
-    env: {
-      UPLOADS: bindings.r2({
-        name: "escruta-uploads",
-      }),
-      JOBS_QUEUE: bindings.queue<QueueJobMessage>({
+    triggers: [
+      triggers.queue({
         name: "escruta-jobs",
+        deadLetterQueue: "escruta-jobs-dlq",
+        maxBatchSize: 1,
+        maxBatchTimeout: 1,
+        maxRetries: 3,
+        retryDelay: 15,
+        maxConcurrency: 2,
       }),
-      EMAIL: bindings.sendEmail(),
-      // Runtime defaults forwarded to the stateless Rust container
-      ESCRUTA_CONTAINER_POOL_SIZE: bindings.text("3"),
-      ESCRUTA_JOB_CONTAINER_POOL_SIZE: bindings.text("2"),
-      ESCRUTA_CONTAINER_INSTANCE_TYPE: bindings.text("basic"),
-      ESCRUTA_CONTAINER_INACTIVITY_MS: bindings.text("300000"),
+    ],
+    env: {
       ESCRUTA_JOB_MAX_ATTEMPTS: bindings.text("4"),
       ESCRUTA_DB_NAMESPACE: bindings.text("main"),
       ESCRUTA_DB_DATABASE: bindings.text("main"),
@@ -61,26 +39,17 @@ export default defineConfig({
       ESCRUTA_GRAPH_RAG_ENABLED: bindings.text("true"),
       ESCRUTA_GRAPH_RAG_MAX_CHUNKS: bindings.text("24"),
       ESCRUTA_GRAPH_RAG_PARALLELISM: bindings.text("4"),
-      ESCRUTA_LOG_FORMAT: bindings.text("json"),
       RUST_LOG: bindings.text("info"),
-      // Required secrets (configure via `cf workers secrets update` or `.dev.vars`)
-      ESCRUTA_INTERNAL_SECRET: bindings.secret(),
-      ESCRUTA_DB_URL: bindings.secret(),
-      ESCRUTA_AI_BASE_URL: bindings.secret(),
-      ESCRUTA_AI_API_KEY: bindings.secret(),
-      ESCRUTA_AI_MODEL: bindings.secret(),
-    },
-    triggers: [
-      triggers.queue({
-        name: "escruta-jobs",
-        maxBatchSize: 1,
-        maxBatchTimeout: 1,
-        maxRetries: 3,
-        retryDelay: 15,
-        maxConcurrency: 10,
-        deadLetterQueue: "escruta-jobs-dlq",
+      USER_REALTIME_HUB: bindings.durableObject({
+        worker: "escruta-core",
+        exportName: "UserRealtimeHub",
       }),
-    ],
+      UPLOADS: bindings.r2({ name: "escruta-uploads" }),
+      JOBS_QUEUE: bindings.queue({ name: "escruta-jobs" }),
+      EMAIL: bindings.sendEmail(),
+    },
+    exports: {
+      UserRealtimeHub: exports.durableObject({ storage: "sqlite" }),
+    },
   },
-  containers: [coreContainer],
 });

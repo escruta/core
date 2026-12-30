@@ -6,17 +6,10 @@
     "dev": "cf dev",
     "build": "cf build",
     "deploy": "cf deploy",
-    "types": "cf workers types",
-    "lint": "oxlint --fix",
-    "format": "oxfmt",
-    "typecheck": "tsc --noEmit",
-    "check": "pnpm types && pnpm lint && pnpm format && pnpm typecheck"
+    "deploy:dry": "cf deploy --dry-run"
   },
   "devDependencies": {
-    "cf": "^1.2.0",
-    "oxfmt": "^0.83.0",
-    "oxlint": "^1.98.0",
-    "typescript": "^7.1.2",
-    "wrangler": "^4.176.0"
+    "cf": "^1.4.0",
+    "wrangler": "^4.177.0"
   }
 }

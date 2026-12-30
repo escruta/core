@@ -1,6 +1,8 @@
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::services::service_http::{ensure_api_key, http_error, normalize_title, truncate_chars};
+use crate::services::service_http::{
+    build_http_client, ensure_api_key, http_error, normalize_title, truncate_chars,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,13 +71,13 @@ pub fn build_web_search_service(config: &AppConfig) -> Option<Arc<dyn WebSearchS
         return None;
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(45))
-        .user_agent("escruta-core/0.1")
-        .build()
-        .map_err(|e| tracing::warn!("Failed to build web search HTTP client: {e}"))
-        .ok()?;
+    let client = build_http_client(
+        Some("escruta-core/0.1"),
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(45)),
+    )
+    .map_err(|e| tracing::warn!("Failed to build web search HTTP client: {e}"))
+    .ok()?;
 
     Some(Arc::new(TinyFishWebSearch::new(
         client,
@@ -163,13 +165,8 @@ impl TinyFishWebSearch {
     }
 }
 
-#[async_trait]
-impl WebSearchService for TinyFishWebSearch {
-    fn provider_name(&self) -> &'static str {
-        "tinyfish"
-    }
-
-    async fn search(
+impl TinyFishWebSearch {
+    async fn search_inner(
         &self,
         query: &str,
         limit: usize,
@@ -202,6 +199,7 @@ impl WebSearchService for TinyFishWebSearch {
         let response = self
             .client
             .get(&self.search_url)
+            .timeout(Duration::from_secs(45))
             .header("X-API-Key", self.api_key.trim())
             .query(&params)
             .send()
@@ -225,6 +223,25 @@ impl WebSearchService for TinyFishWebSearch {
             AppError::Internal(anyhow::anyhow!("Invalid TinyFish TinySearch JSON: {e}"))
         })?;
         Ok(Self::parse_results(&payload, limit))
+    }
+}
+
+#[async_trait]
+impl WebSearchService for TinyFishWebSearch {
+    fn provider_name(&self) -> &'static str {
+        "tinyfish"
+    }
+
+    async fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        purpose: Option<&str>,
+    ) -> AppResult<Vec<WebSearchResult>> {
+        worker::send::SendFuture::new(async move {
+            self.search_inner(query, limit, purpose).await
+        })
+        .await
     }
 }
 

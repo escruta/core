@@ -64,6 +64,7 @@ impl FromRequestParts<AppState> for InternalAuth {
     }
 }
 
+#[worker::send]
 async fn process_source_job(
     _auth: InternalAuth,
     State(state): State<AppState>,
@@ -80,6 +81,7 @@ async fn process_source_job(
     }
 }
 
+#[worker::send]
 async fn fail_source_job(
     _auth: InternalAuth,
     State(state): State<AppState>,
@@ -96,6 +98,7 @@ async fn fail_source_job(
     Ok((StatusCode::OK, Json(json!({ "status": "failed" }))))
 }
 
+#[worker::send]
 async fn process_tool_job(
     _auth: InternalAuth,
     State(state): State<AppState>,
@@ -116,6 +119,7 @@ async fn process_tool_job(
     }
 }
 
+#[worker::send]
 async fn fail_tool_job(
     _auth: InternalAuth,
     State(state): State<AppState>,

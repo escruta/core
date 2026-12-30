@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::ReasoningEffort;
+use crate::services::service_http::build_http_client;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
@@ -140,9 +141,7 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn new(config: &AppConfig) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .build()?;
+        let client = build_http_client(None, Some(Duration::from_secs(5)), None)?;
 
         let completions_url = build_completions_url(&config.ai_base_url);
         let session_header =
@@ -239,7 +238,7 @@ impl OpenAiProvider {
                         || status_code == 504)
                         && attempt < max_attempts
                     {
-                        tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
                         continue;
                     }
 
@@ -255,7 +254,7 @@ impl OpenAiProvider {
                 Err(err) => {
                     tracing::warn!("AI request failed (attempt {}): {}", attempt, err);
                     if attempt < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
                         continue;
                     }
                     let status = if err.is_timeout() {
@@ -270,9 +269,8 @@ impl OpenAiProvider {
     }
 }
 
-#[async_trait]
-impl AiProvider for OpenAiProvider {
-    async fn complete(&self, request: AiCompletionRequest) -> AppResult<AiCompletionResponse> {
+impl OpenAiProvider {
+    async fn complete_inner(&self, request: AiCompletionRequest) -> AppResult<AiCompletionResponse> {
         let mut body = self.build_request_body(&request, false);
         let resp = match self
             .send_with_retry(&body, Some(Duration::from_secs(120)))
@@ -340,7 +338,7 @@ impl AiProvider for OpenAiProvider {
         })
     }
 
-    async fn stream(
+    async fn stream_inner(
         &self,
         request: AiCompletionRequest,
     ) -> AppResult<mpsc::UnboundedReceiver<AppResult<AiStreamChunk>>> {
@@ -348,7 +346,7 @@ impl AiProvider for OpenAiProvider {
         let resp = self.send_with_retry(&body, None).await?;
         let (tx, rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             let mut byte_stream = resp.bytes_stream();
             let mut line_buffer = String::new();
             let mut pending_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
@@ -471,6 +469,20 @@ impl AiProvider for OpenAiProvider {
         });
 
         Ok(rx)
+    }
+}
+
+#[async_trait]
+impl AiProvider for OpenAiProvider {
+    async fn complete(&self, request: AiCompletionRequest) -> AppResult<AiCompletionResponse> {
+        worker::send::SendFuture::new(async move { self.complete_inner(request).await }).await
+    }
+
+    async fn stream(
+        &self,
+        request: AiCompletionRequest,
+    ) -> AppResult<mpsc::UnboundedReceiver<AppResult<AiStreamChunk>>> {
+        worker::send::SendFuture::new(async move { self.stream_inner(request).await }).await
     }
 }
 

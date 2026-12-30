@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
+use crate::services::service_http::build_http_client;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -83,10 +84,11 @@ impl OpenAiEmbeddingProvider {
             anyhow::bail!("ESCRUTA_EMBEDDING_MODEL must not be empty");
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .build()?;
+        let client = build_http_client(
+            None,
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(60)),
+        )?;
 
         let embeddings_url = build_embeddings_url(base_url);
         let session_header =
@@ -149,6 +151,7 @@ impl OpenAiEmbeddingProvider {
             attempt += 1;
             let result = self
                 .apply_headers(self.client.post(&self.embeddings_url))
+                .timeout(Duration::from_secs(60))
                 .json(body)
                 .send()
                 .await;
@@ -178,7 +181,7 @@ impl OpenAiEmbeddingProvider {
                         || status_code == 504)
                         && attempt < max_attempts
                     {
-                        tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
                         continue;
                     }
 
@@ -194,7 +197,7 @@ impl OpenAiEmbeddingProvider {
                 Err(err) => {
                     tracing::warn!("Embedding request failed (attempt {}): {}", attempt, err);
                     if attempt < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
                         continue;
                     }
                     let status = if err.is_timeout() {
@@ -209,21 +212,8 @@ impl OpenAiEmbeddingProvider {
     }
 }
 
-#[async_trait]
-impl EmbeddingProvider for OpenAiEmbeddingProvider {
-    fn is_enabled(&self) -> bool {
-        true
-    }
-
-    fn model_name(&self) -> &str {
-        &self.model
-    }
-
-    fn dimensions(&self) -> usize {
-        self.dimensions
-    }
-
-    async fn embed_batch(&self, inputs: &[String]) -> AppResult<Vec<Vec<f32>>> {
+impl OpenAiEmbeddingProvider {
+    async fn embed_batch_inner(&self, inputs: &[String]) -> AppResult<Vec<Vec<f32>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -245,6 +235,25 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
         })?;
 
         parse_embeddings_response(&raw, inputs.len(), self.dimensions)
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for OpenAiEmbeddingProvider {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    async fn embed_batch(&self, inputs: &[String]) -> AppResult<Vec<Vec<f32>>> {
+        worker::send::SendFuture::new(async move { self.embed_batch_inner(inputs).await }).await
     }
 }
 
@@ -421,7 +430,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let mut cfg = AppConfig::from_env();
+        let mut cfg = AppConfig::from_lookup(|_| None);
         cfg.embedding_base_url = format!("http://{addr}/v1");
         cfg.embedding_api_key = "test-key".to_string();
         cfg.embedding_model = "text-embedding-test".to_string();
@@ -453,7 +462,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let mut cfg = AppConfig::from_env();
+        let mut cfg = AppConfig::from_lookup(|_| None);
         cfg.embedding_base_url = format!("http://{addr}/v1");
         cfg.embedding_api_key = "test-key".to_string();
         cfg.embedding_model = "text-embedding-test".to_string();

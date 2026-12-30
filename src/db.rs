@@ -45,7 +45,13 @@ struct CountRow {
 ///
 /// Retries transient startup / Earth cold-start `503` responses with exponential backoff.
 pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
-    let endpoint = config.surreal_endpoint()?;
+    let mut endpoint = config.surreal_endpoint()?;
+    // Workers use SurrealDB's HTTP transport only; map ws(s):// to http(s)://.
+    if let Some(rest) = endpoint.strip_prefix("wss://") {
+        endpoint = format!("https://{rest}");
+    } else if let Some(rest) = endpoint.strip_prefix("ws://") {
+        endpoint = format!("http://{rest}");
+    }
     let is_local_mem = endpoint == "memory"
         || endpoint.starts_with("memory?")
         || endpoint.starts_with("mem://");
@@ -66,7 +72,7 @@ pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
                         err,
                         delay
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::runtime::sleep(delay).await;
                     attempt += 1;
                     continue;
                 }
@@ -200,7 +206,7 @@ pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
                         err,
                         delay
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::runtime::sleep(delay).await;
                     attempt += 1;
                 }
                 Err(err) => return Err(err),
@@ -335,7 +341,7 @@ async fn query_with_retry(
                         anyhow_err,
                         delay
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::runtime::sleep(delay).await;
                     attempt += 1;
                     continue;
                 }

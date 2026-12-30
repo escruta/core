@@ -32,9 +32,8 @@ impl TinyFishFetchClient {
     }
 }
 
-#[async_trait]
-impl UrlExtractor for TinyFishFetchClient {
-    async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse> {
+impl TinyFishFetchClient {
+    async fn extract_url_inner(&self, url: &str) -> AppResult<ExtractorResponse> {
         ensure_api_key(
             &self.api_key,
             "ESCRUTA_TINYFISH_API_KEY",
@@ -42,9 +41,11 @@ impl UrlExtractor for TinyFishFetchClient {
         )?;
         let url = validate_http_url(url)?;
 
+        let timeout = std::time::Duration::from_millis(TINYFISH_PER_URL_TIMEOUT_MS + 40_000);
         let response = self
             .client
             .post(&self.fetch_url)
+            .timeout(timeout)
             .header("X-API-Key", self.api_key.trim())
             .json(&json!({
                 "urls": [url],
@@ -118,5 +119,12 @@ impl UrlExtractor for TinyFishFetchClient {
         Err(AppError::Internal(anyhow::anyhow!(
             "TinyFish returned no results for '{url}'"
         )))
+    }
+}
+
+#[async_trait]
+impl UrlExtractor for TinyFishFetchClient {
+    async fn extract_url(&self, url: &str) -> AppResult<ExtractorResponse> {
+        worker::send::SendFuture::new(async move { self.extract_url_inner(url).await }).await
     }
 }

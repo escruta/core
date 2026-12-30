@@ -1,8 +1,8 @@
 use crate::models::AgentStep;
+use crate::runtime::Instant;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub type StepListener = Arc<dyn Fn(&AgentStep) + Send + Sync>;
 pub type ThoughtListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
