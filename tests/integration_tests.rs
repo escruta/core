@@ -22,7 +22,6 @@ use escruta_core::services::realtime::RealtimePublisher;
 use escruta_core::services::web_search::{WebSearchResult, WebSearchService};
 use escruta_core::state::AppState;
 use futures::channel::mpsc as futures_mpsc;
-use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -405,12 +404,6 @@ async fn setup_test_env_inner(
     vector_index_type: Option<EmbeddingIndexType>,
     graph_rag_enabled: bool,
 ) -> TestEnv {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .try_init();
     let mut config = AppConfig::from_lookup(|_| None);
     let default_url = if cfg!(feature = "embedded") {
         "mem://"
@@ -531,7 +524,9 @@ async fn send_json(
 
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let text = String::from_utf8_lossy(&bytes).to_string();
     (status, text)
 }
@@ -2318,10 +2313,9 @@ async fn serverless_queue_internal_worker_auth_and_retries() {
         large_resp.headers().get("content-encoding").is_none(),
         "Worker must not gzip-encode responses when edge handles compression"
     );
-    let large_resp_bytes = http_body_util::BodyExt::collect(large_resp.into_body())
+    let large_resp_bytes = axum::body::to_bytes(large_resp.into_body(), usize::MAX)
         .await
-        .unwrap()
-        .to_bytes();
+        .unwrap();
     let large_json: Value = serde_json::from_slice(&large_resp_bytes).unwrap();
     assert_eq!(large_json["status"], "READY");
     assert!(large_json["content"].as_str().unwrap().len() > 2000);

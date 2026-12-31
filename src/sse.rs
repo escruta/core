@@ -138,7 +138,6 @@ impl Stream for SseBody {
 mod tests {
     use super::*;
     use futures::executor::block_on;
-    use http_body_util::BodyExt;
 
     #[test]
     fn response_body_drives_stream_task_to_completion() {
@@ -148,7 +147,7 @@ mod tests {
             sink.send_text("second", "two");
         });
         let body = response.into_response().into_body();
-        let bytes = block_on(body.collect()).expect("collect SSE body").to_bytes();
+        let bytes = block_on(axum::body::to_bytes(body, usize::MAX)).expect("collect SSE body");
         let text = String::from_utf8(bytes.to_vec()).expect("UTF-8 SSE body");
 
         assert!(text.contains("event:first\ndata:one\n\n"));
