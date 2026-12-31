@@ -42,7 +42,8 @@ Internal tuning knobs are constants in the services instead of environment varia
 | GraphRAG extraction | Up to 24 sampled chunks with 4 parallel extraction windows                                                                         |
 | Background jobs     | 4 total delivery attempts (`1 + maxRetries`, matching the queue trigger with `maxRetries: 3`)                                      |
 | TinyFish            | Fixed TinyFetch/TinySearch endpoints; web search is enabled whenever `ESCRUTA_TINYFISH_API_KEY` is set                             |
-| Agent web search    | 5 results per search (the `/web-search` endpoint accepts `1..=10` via `limit`)                                                     |
+| Agent retrieval     | Up to 10 passages per search, 12 graph entities, 12 exact matches, 5 opening chunks, 6 default read chunks (max 12), 3-chunk surrounding window (max 6) |
+| Agent web search    | 8 results per search (the `/web-search` endpoint accepts `1..=10` via `limit`) and pages truncated at 40,000 chars                  |
 | Email verification  | OTP codes are logged at INFO only when the `EMAIL` binding is unavailable                                                          |
 
 ## Worker bindings (`cloudflare.config.ts`)

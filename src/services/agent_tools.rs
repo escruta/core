@@ -20,19 +20,19 @@ use std::sync::Arc;
 use surrealdb::types::RecordId;
 use uuid::Uuid;
 
-const SEARCH_TOP_K: usize = 6;
-const GRAPH_SEARCH_TOP_K: usize = 8;
-const EXACT_SEARCH_TOP_K: i64 = 8;
-const OPENING_CHUNKS_LIMIT: i64 = 3;
-const DEFAULT_READ_CHUNKS_COUNT: i32 = 4;
-const MAX_READ_CHUNKS_COUNT: i32 = 8;
-const DEFAULT_SURROUNDING_WINDOW: i32 = 2;
-const MAX_SURROUNDING_WINDOW: i32 = 4;
-const MAX_LIST_SOURCES: usize = 50;
-const MAX_EXACT_PHRASE_LENGTH: usize = 200;
+const SEARCH_TOP_K: usize = 10;
+const GRAPH_SEARCH_TOP_K: usize = 12;
+const EXACT_SEARCH_TOP_K: i64 = 12;
+const OPENING_CHUNKS_LIMIT: i64 = 5;
+const DEFAULT_READ_CHUNKS_COUNT: i32 = 6;
+const MAX_READ_CHUNKS_COUNT: i32 = 12;
+const DEFAULT_SURROUNDING_WINDOW: i32 = 3;
+const MAX_SURROUNDING_WINDOW: i32 = 6;
+const MAX_LIST_SOURCES: usize = 100;
+const MAX_EXACT_PHRASE_LENGTH: usize = 300;
 const MAX_WEB_SEARCH_QUERY_LENGTH: usize = 1_000;
-const DEFAULT_WEB_SEARCH_MAX_RESULTS: usize = 5;
-const MAX_FETCHED_WEB_PAGE_CHARS: usize = 24_000;
+const DEFAULT_WEB_SEARCH_MAX_RESULTS: usize = 8;
+const MAX_FETCHED_WEB_PAGE_CHARS: usize = 40_000;
 
 pub struct NotebookAgentToolset {
     notebook_id: Uuid,
@@ -92,7 +92,9 @@ impl NotebookAgentToolset {
         let mut defs = vec![
             tool_def(
                 "searchSources",
-                "Search the selected notebook sources for passages relevant to a specific query. Use focused keywords, concepts, or questions. You can call this multiple times with different queries.",
+                &format!(
+                    "Search the selected notebook sources for up to {SEARCH_TOP_K} passages relevant to a specific query. Use focused keywords, concepts, or questions. You can call this multiple times with different queries."
+                ),
                 json!({
                     "type": "object",
                     "properties": {
@@ -110,7 +112,9 @@ impl NotebookAgentToolset {
             ),
             tool_def(
                 "searchExactMatch",
-                "Search the selected notebook sources for an exact literal phrase, acronym, code snippet, symbol, formula, or proper name (case-insensitive substring match). Use this when keyword search misses exact quotes, short terms, identifiers, or punctuation.",
+                &format!(
+                    "Search the selected notebook sources for an exact literal phrase, acronym, code snippet, symbol, formula, or proper name (case-insensitive substring match, up to {EXACT_SEARCH_TOP_K} matches). Use this when keyword search misses exact quotes, short terms, identifiers, or punctuation."
+                ),
                 json!({
                     "type": "object",
                     "properties": {
@@ -132,7 +136,9 @@ impl NotebookAgentToolset {
             ),
             tool_def(
                 "getSourceOverview",
-                "Read the summary and opening sections of a specific source by its Document UUID. Use this to understand the structure, main ideas, or overall content of a source.",
+                &format!(
+                    "Read the summary and first {OPENING_CHUNKS_LIMIT} passages of a specific source by its Document UUID. Use this to understand the structure, main ideas, or overall content of a source, then continue with readSourceChunks."
+                ),
                 json!({
                     "type": "object",
                     "properties": {
@@ -160,11 +166,13 @@ impl NotebookAgentToolset {
                         },
                         "startChunkIndex": {
                             "type": "integer",
-                            "description": "0-based starting chunk index (for example 0, 3, or 10)"
+                            "description": "0-based starting chunk index (for example 0, 5, or 10)"
                         },
                         "count": {
                             "type": "integer",
-                            "description": "Number of consecutive chunks to read (1 to 8, default 4)"
+                            "description": format!(
+                                "Number of consecutive chunks to read (1 to {MAX_READ_CHUNKS_COUNT}, default {DEFAULT_READ_CHUNKS_COUNT})"
+                            )
                         },
                         "rationale": {
                             "type": "string",
@@ -186,7 +194,9 @@ impl NotebookAgentToolset {
                         },
                         "window": {
                             "type": "integer",
-                            "description": "Number of chunks to include before and after (1 to 4, default 2)"
+                            "description": format!(
+                                "Number of chunks to include before and after (1 to {MAX_SURROUNDING_WINDOW}, default {DEFAULT_SURROUNDING_WINDOW})"
+                            )
                         },
                         "rationale": {
                             "type": "string",
@@ -198,7 +208,9 @@ impl NotebookAgentToolset {
             ),
             tool_def(
                 "listSources",
-                "List available sources and source groups in the current scope, optionally filtering by title/URL keyword or source group UUID. Use this when the notebook has many sources or you want to discover sources organized in groups.",
+                &format!(
+                    "List up to {MAX_LIST_SOURCES} available sources and source groups in the current scope, optionally filtering by title/URL keyword or source group UUID. Use this when the notebook has many sources or you want to discover sources organized in groups."
+                ),
                 json!({
                     "type": "object",
                     "properties": {
@@ -232,7 +244,7 @@ impl NotebookAgentToolset {
             ),
             tool_def(
                 "calculate",
-                "Evaluate a mathematical expression deterministically with exact decimal arithmetic and scientific functions. Supports +, -, *, /, % (modulo), ^ (power), parentheses, constants (pi, e, tau), and functions: sqrt, cbrt, abs, round, floor, ceil, sign, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, ln, log, log10, log2, exp, pow, mod, min, max, sum, avg, mean, factorial, deg, rad. Always use this instead of mental arithmetic for calculations.",
+                "Evaluate a mathematical expression deterministically with exact decimal arithmetic and scientific functions. Supports +, -, *, /, % (modulo), ^ (power), parentheses, constants (pi, e, tau), and functions: sqrt, cbrt, abs, round, floor, ceil, sign, sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, ln, log, log10, log2, exp, pow, mod, min, max, sum, avg, mean, factorial/fact, deg, rad. Always use this instead of mental arithmetic for calculations.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -263,7 +275,9 @@ impl NotebookAgentToolset {
                         },
                         "maxResults": {
                             "type": "integer",
-                            "description": "Optional number of web results to return (1 to the configured maximum, typically 5)"
+                            "description": format!(
+                                "Optional number of web results to return (1 to {DEFAULT_WEB_SEARCH_MAX_RESULTS}, default {DEFAULT_WEB_SEARCH_MAX_RESULTS})"
+                            )
                         },
                         "rationale": {
                             "type": "string",
@@ -275,7 +289,9 @@ impl NotebookAgentToolset {
             ));
             defs.push(tool_def(
                 "fetchUrl",
-                "Fetch a public web page by URL and return its clean main content as Markdown. Use this to read a full page found through webSearch, a citation URL, or a URL provided by the user.",
+                &format!(
+                    "Fetch a public web page by URL and return its clean main content as Markdown (up to {MAX_FETCHED_WEB_PAGE_CHARS} characters). Use this to read a full page found through webSearch, a citation URL, or a URL provided by the user."
+                ),
                 json!({
                     "type": "object",
                     "properties": {
@@ -797,6 +813,14 @@ impl NotebookAgentToolset {
         if !opening_docs.is_empty() {
             out.push_str("\nOpening passages:\n");
             append_documents(&mut out, &opening_docs, None);
+            if let Some(last) = opening_docs.last() {
+                let next_idx = last.chunk_index + 1;
+                if i64::from(next_idx) < total_chunks {
+                    out.push_str(&format!(
+                        "Next chunk index: {next_idx} (use readSourceChunks to continue).\n"
+                    ));
+                }
+            }
         }
 
         let summary_status = if has_summary {
@@ -941,6 +965,9 @@ impl NotebookAgentToolset {
         let mut out = format!("Source: {title} | Document ID: {parsed_id} | Showing {range_label}");
         if total_chunks > 0 {
             out.push_str(&format!(" (total chunks: {total_chunks})"));
+        }
+        if total_chunks > 0 && i64::from(last_idx) + 1 < total_chunks {
+            out.push_str(&format!(" | Next chunk index: {}", last_idx + 1));
         }
         out.push_str("\n\n");
         append_documents(&mut out, &docs, None);
