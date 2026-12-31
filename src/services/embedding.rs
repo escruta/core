@@ -76,11 +76,7 @@ impl OpenAiEmbeddingProvider {
             anyhow::bail!("ESCRUTA_EMBEDDING_MODEL must not be empty");
         }
 
-        let client = build_http_client(
-            None,
-            Some(Duration::from_secs(5)),
-            Some(Duration::from_secs(60)),
-        )?;
+        let client = build_http_client(None)?;
 
         let embeddings_url = build_embeddings_url(base_url);
         let session_header =
@@ -170,7 +166,7 @@ impl OpenAiEmbeddingProvider {
                         || status_code == 504)
                         && attempt < max_attempts
                     {
-                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        worker::send::SendFuture::new(worker::Delay::from(Duration::from_millis(500 * attempt as u64))).await;
                         continue;
                     }
 
@@ -186,7 +182,7 @@ impl OpenAiEmbeddingProvider {
                 Err(err) => {
                     tracing::warn!("Embedding request failed (attempt {}): {}", attempt, err);
                     if attempt < max_attempts {
-                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        worker::send::SendFuture::new(worker::Delay::from(Duration::from_millis(500 * attempt as u64))).await;
                         continue;
                     }
                     let status = if err.is_timeout() {

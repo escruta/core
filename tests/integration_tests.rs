@@ -21,6 +21,7 @@ use escruta_core::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind,
 use escruta_core::services::realtime::RealtimePublisher;
 use escruta_core::services::web_search::{WebSearchResult, WebSearchService};
 use escruta_core::state::AppState;
+use futures::channel::mpsc as futures_mpsc;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -167,34 +168,36 @@ impl AiProvider for MockAiProvider {
     async fn stream(
         &self,
         request: AiCompletionRequest,
-    ) -> AppResult<mpsc::UnboundedReceiver<AppResult<AiStreamChunk>>> {
+    ) -> AppResult<futures_mpsc::UnboundedReceiver<AppResult<AiStreamChunk>>> {
         self.recorded_prompts.lock().push(request);
         let next = self.queue.lock().pop_front();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = futures_mpsc::unbounded();
         match next {
             Some(ScriptedStep::Stream(chunks)) => {
                 for chunk in chunks {
-                    let _ = tx.send(Ok(chunk));
+                    let _ = tx.unbounded_send(Ok(chunk));
                 }
             }
             Some(ScriptedStep::Complete(resp)) => {
                 if let Some(r) = resp.reasoning_content {
-                    let _ = tx.send(Ok(AiStreamChunk::Reasoning(r)));
+                    let _ = tx.unbounded_send(Ok(AiStreamChunk::Reasoning(r)));
                 }
                 if !resp.content.is_empty() {
-                    let _ = tx.send(Ok(AiStreamChunk::Content(resp.content)));
+                    let _ = tx.unbounded_send(Ok(AiStreamChunk::Content(resp.content)));
                 }
                 if !resp.tool_calls.is_empty() {
-                    let _ = tx.send(Ok(AiStreamChunk::ToolCalls(resp.tool_calls)));
+                    let _ = tx.unbounded_send(Ok(AiStreamChunk::ToolCalls(resp.tool_calls)));
                 }
-                let _ = tx.send(Ok(AiStreamChunk::Done));
+                let _ = tx.unbounded_send(Ok(AiStreamChunk::Done));
             }
             Some(ScriptedStep::Error(err)) => {
                 return Err(err);
             }
             None => {
-                let _ = tx.send(Ok(AiStreamChunk::Content("Default streamed reply".to_string())));
-                let _ = tx.send(Ok(AiStreamChunk::Done));
+                let _ = tx.unbounded_send(Ok(AiStreamChunk::Content(
+                    "Default streamed reply".to_string(),
+                )));
+                let _ = tx.unbounded_send(Ok(AiStreamChunk::Done));
             }
         }
         Ok(rx)

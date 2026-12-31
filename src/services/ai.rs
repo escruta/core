@@ -5,12 +5,12 @@ use crate::services::service_http::build_http_client;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
+use futures::channel::mpsc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiToolCall {
@@ -141,7 +141,7 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn new(config: &AppConfig) -> anyhow::Result<Self> {
-        let client = build_http_client(None, Some(Duration::from_secs(5)), None)?;
+        let client = build_http_client(None)?;
 
         let completions_url = build_completions_url(&config.ai_base_url);
         let session_header =
@@ -236,7 +236,7 @@ impl OpenAiProvider {
                         || status_code == 504)
                         && attempt < max_attempts
                     {
-                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        worker::send::SendFuture::new(worker::Delay::from(Duration::from_millis(500 * attempt as u64))).await;
                         continue;
                     }
 
@@ -252,7 +252,7 @@ impl OpenAiProvider {
                 Err(err) => {
                     tracing::warn!("AI request failed (attempt {}): {}", attempt, err);
                     if attempt < max_attempts {
-                        crate::runtime::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                        worker::send::SendFuture::new(worker::Delay::from(Duration::from_millis(500 * attempt as u64))).await;
                         continue;
                     }
                     let status = if err.is_timeout() {
@@ -340,9 +340,9 @@ impl OpenAiProvider {
     ) -> AppResult<mpsc::UnboundedReceiver<AppResult<AiStreamChunk>>> {
         let body = self.build_request_body(&request, true);
         let resp = self.send_with_retry(&body, None).await?;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded();
 
-        crate::runtime::spawn(async move {
+        worker::wasm_bindgen_futures::spawn_local(async move {
             let mut byte_stream = resp.bytes_stream();
             let mut line_buffer = String::new();
             let mut pending_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
@@ -354,7 +354,7 @@ impl OpenAiProvider {
                 let bytes = match chunk_res {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = tx.send(Err(AppError::Internal(anyhow::anyhow!(
+                        let _ = tx.unbounded_send(Err(AppError::Internal(anyhow::anyhow!(
                             "AI stream error: {e}"
                         ))));
                         return;
@@ -377,9 +377,9 @@ impl OpenAiProvider {
                     if data == "[DONE]" {
                         if !pending_calls.is_empty() {
                             let calls = finalize_tool_calls(&mut pending_calls);
-                            let _ = tx.send(Ok(AiStreamChunk::ToolCalls(calls)));
+                            let _ = tx.unbounded_send(Ok(AiStreamChunk::ToolCalls(calls)));
                         }
-                        let _ = tx.send(Ok(AiStreamChunk::Done));
+                        let _ = tx.unbounded_send(Ok(AiStreamChunk::Done));
                         return;
                     }
 
@@ -402,7 +402,7 @@ impl OpenAiProvider {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             && tx
-                                .send(Ok(AiStreamChunk::Reasoning(reasoning.to_string())))
+                                .unbounded_send(Ok(AiStreamChunk::Reasoning(reasoning.to_string())))
                                 .is_err()
                             {
                                 return;
@@ -413,7 +413,7 @@ impl OpenAiProvider {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             && tx
-                                .send(Ok(AiStreamChunk::Content(content.to_string())))
+                                .unbounded_send(Ok(AiStreamChunk::Content(content.to_string())))
                                 .is_err()
                             {
                                 return;
@@ -450,7 +450,10 @@ impl OpenAiProvider {
                         && !pending_calls.is_empty()
                     {
                         let calls = finalize_tool_calls(&mut pending_calls);
-                        if tx.send(Ok(AiStreamChunk::ToolCalls(calls))).is_err() {
+                        if tx
+                            .unbounded_send(Ok(AiStreamChunk::ToolCalls(calls)))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -459,9 +462,9 @@ impl OpenAiProvider {
 
             if !pending_calls.is_empty() {
                 let calls = finalize_tool_calls(&mut pending_calls);
-                let _ = tx.send(Ok(AiStreamChunk::ToolCalls(calls)));
+                let _ = tx.unbounded_send(Ok(AiStreamChunk::ToolCalls(calls)));
             }
-            let _ = tx.send(Ok(AiStreamChunk::Done));
+            let _ = tx.unbounded_send(Ok(AiStreamChunk::Done));
         });
 
         Ok(rx)

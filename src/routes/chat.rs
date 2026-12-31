@@ -21,6 +21,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
+use futures::StreamExt;
 use regex::Regex;
 use serde_json::json;
 use std::collections::HashSet;
@@ -692,11 +693,11 @@ async fn execute_stream_chat(
         &json!({ "conversationId": params.conversation_id }),
     );
 
-    crate::runtime::spawn(async move {
+    let task = async move {
         run_stream_task(state, params, sink).await;
-    });
+    };
 
-    Ok(response)
+    Ok(response.with_task(task))
 }
 
 async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSender) {
@@ -806,38 +807,41 @@ async fn run_stream_task(state: AppState, params: StreamChatParams, sink: SseSen
         );
 
         loop {
-            tokio::select! {
-                _ = sink.closed() => {
+            let closed = sink.closed();
+            let next_item = rx.next();
+            futures::pin_mut!(closed, next_item);
+            let maybe_item = match futures::future::select(closed, next_item).await {
+                futures::future::Either::Left(((), _)) => {
                     cancelled = true;
                     break;
                 }
-                maybe_item = rx.recv() => {
-                    let Some(item) = maybe_item else {
+                futures::future::Either::Right((item, _)) => item,
+            };
+
+            let Some(item) = maybe_item else {
+                break;
+            };
+            match item {
+                Ok(AiStreamChunk::Reasoning(r)) => {
+                    trace_recorder.append_thought(&r);
+                }
+                Ok(AiStreamChunk::Content(c)) => {
+                    round_content.push_str(&c);
+                    parser.accept(&c);
+                    if sink.is_closed() {
+                        cancelled = true;
                         break;
-                    };
-                    match item {
-                        Ok(AiStreamChunk::Reasoning(r)) => {
-                            trace_recorder.append_thought(&r);
-                        }
-                        Ok(AiStreamChunk::Content(c)) => {
-                            round_content.push_str(&c);
-                            parser.accept(&c);
-                            if sink.is_closed() {
-                                cancelled = true;
-                                break;
-                            }
-                        }
-                        Ok(AiStreamChunk::ToolCalls(calls)) => {
-                            round_tool_calls.extend(calls);
-                        }
-                        Ok(AiStreamChunk::Done) => {
-                            break;
-                        }
-                        Err(e) => {
-                            stream_err = Some(e.to_string());
-                            break;
-                        }
                     }
+                }
+                Ok(AiStreamChunk::ToolCalls(calls)) => {
+                    round_tool_calls.extend(calls);
+                }
+                Ok(AiStreamChunk::Done) => {
+                    break;
+                }
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
                 }
             }
         }

@@ -66,13 +66,9 @@ pub fn build_web_search_service(config: &AppConfig) -> Option<Arc<dyn WebSearchS
         return None;
     }
 
-    let client = build_http_client(
-        Some("escruta-core/0.1"),
-        Some(Duration::from_secs(10)),
-        Some(Duration::from_secs(45)),
-    )
-    .map_err(|e| tracing::warn!("Failed to build web search HTTP client: {e}"))
-    .ok()?;
+    let client = build_http_client(Some("escruta-core/0.1"))
+        .map_err(|e| tracing::warn!("Failed to build web search HTTP client: {e}"))
+        .ok()?;
 
     Some(Arc::new(TinyFishWebSearch::new(
         client,

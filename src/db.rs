@@ -72,7 +72,7 @@ pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
                         err,
                         delay
                     );
-                    crate::runtime::sleep(delay).await;
+                    worker::send::SendFuture::new(worker::Delay::from(delay)).await;
                     attempt += 1;
                     continue;
                 }
@@ -203,7 +203,7 @@ pub async fn run_migrations(db: &Db) -> anyhow::Result<()> {
                         err,
                         delay
                     );
-                    crate::runtime::sleep(delay).await;
+                    worker::send::SendFuture::new(worker::Delay::from(delay)).await;
                     attempt += 1;
                 }
                 Err(err) => return Err(err),
@@ -327,7 +327,7 @@ async fn query_with_retry(
                         anyhow_err,
                         delay
                     );
-                    crate::runtime::sleep(delay).await;
+                    worker::send::SendFuture::new(worker::Delay::from(delay)).await;
                     attempt += 1;
                     continue;
                 }

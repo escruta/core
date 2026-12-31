@@ -6,9 +6,6 @@ use crate::models::ExtractorResponse;
 use crate::services::service_http::build_http_client;
 use async_trait::async_trait;
 use std::sync::Arc;
-use std::time::Duration;
-
-const SERVICE_TIMEOUT: Duration = Duration::from_secs(150);
 
 #[async_trait]
 pub trait ContentExtractor: Send + Sync {
@@ -50,11 +47,7 @@ impl ContentExtractor for ServiceContentExtractor {
 }
 
 pub fn build_content_extractor(config: &AppConfig) -> anyhow::Result<Arc<dyn ContentExtractor>> {
-    let client = build_http_client(
-        Some("escruta-core/0.1"),
-        Some(Duration::from_secs(10)),
-        Some(SERVICE_TIMEOUT),
-    )?;
+    let client = build_http_client(Some("escruta-core/0.1"))?;
 
     let url_extractor: Arc<dyn UrlExtractor> = Arc::new(tinyfish::TinyFishFetchClient::new(
         client,

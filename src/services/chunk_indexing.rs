@@ -151,7 +151,7 @@ impl ChunkIndexingService {
                 match query.await.and_then(|r| r.check()) {
                     Ok(_) => break,
                     Err(err) if attempt < delays_ms.len() && is_retryable_tx_error(&err) => {
-                        crate::runtime::sleep(std::time::Duration::from_millis(delays_ms[attempt]))
+                        worker::send::SendFuture::new(worker::Delay::from(std::time::Duration::from_millis(delays_ms[attempt])))
                             .await;
                         attempt += 1;
                     }

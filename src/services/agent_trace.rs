@@ -1,5 +1,5 @@
 use crate::models::AgentStep;
-use crate::runtime::Instant;
+use web_time::Instant;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;

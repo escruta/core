@@ -13,7 +13,7 @@ use crate::services::graph_rag::GraphRagService;
 use crate::services::notebook_context::NotebookContextService;
 use crate::services::queue::{JobExecutionOutcome, JobQueue, QueueJobKind, QueueJobMessage};
 use crate::services::realtime::RealtimeService;
-use crate::runtime::Instant;
+use web_time::Instant;
 use crate::services::touch_notebook_last_activity;
 use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};

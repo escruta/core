@@ -26,6 +26,8 @@ On Workers, the isolate initializes lazily on the first request/queue message an
 
 ## Development & verification commands
 
+Tests compile for the host toolchain and use Tokio only as a test harness (`dev-dependencies`); the production Worker build targets `wasm32-unknown-unknown` and calls `worker::Delay`/`spawn_local` directly without platform-specific runtime branches.
+
 ```bash
 # Rust engine (tests run on the host toolchain; production target is Workers)
 cargo test --lib                                          # Unit tests (no DB required)

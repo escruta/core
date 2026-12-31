@@ -210,7 +210,7 @@ async fn runtime(env: &Env) -> anyhow::Result<&'static WorkerRuntime> {
             }
         }
 
-        crate::runtime::sleep(RUNTIME_INIT_POLL_INTERVAL).await;
+        worker::send::SendFuture::new(worker::Delay::from(RUNTIME_INIT_POLL_INTERVAL)).await;
     }
 }
 

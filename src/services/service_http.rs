@@ -1,14 +1,8 @@
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
-use std::time::Duration;
 use url::Url;
 
-pub(crate) fn build_http_client(
-    user_agent: Option<&str>,
-    connect_timeout: Option<Duration>,
-    timeout: Option<Duration>,
-) -> anyhow::Result<reqwest::Client> {
-    let _ = (connect_timeout, timeout);
+pub(crate) fn build_http_client(user_agent: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
 
     if let Some(ua) = user_agent {
