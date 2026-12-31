@@ -15,8 +15,9 @@ use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use std::fmt;
-use std::sync::{Arc, Once};
-use tokio::sync::OnceCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, OnceLock};
+use std::time::Duration;
 use worker::{
     Context, DurableObject, Env, HttpRequest, MessageBatch, MessageExt, State, WebSocket,
     WebSocketIncomingMessage, WebSocketPair, durable_object, event,
@@ -27,8 +28,28 @@ struct WorkerRuntime {
     app: axum::Router,
 }
 
-static RUNTIME: OnceCell<WorkerRuntime> = OnceCell::const_new();
+static RUNTIME: OnceLock<WorkerRuntime> = OnceLock::new();
+static RUNTIME_INITIALIZING: AtomicBool = AtomicBool::new(false);
 static TRACING_INIT: Once = Once::new();
+
+const RUNTIME_INIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+struct RuntimeInitGuard;
+
+impl RuntimeInitGuard {
+    fn try_acquire() -> Option<Self> {
+        RUNTIME_INITIALIZING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for RuntimeInitGuard {
+    fn drop(&mut self) {
+        RUNTIME_INITIALIZING.store(false, Ordering::Release);
+    }
+}
 
 // Queue trigger allows maxRetries = 3, so the initial delivery plus 3 retries = 4 attempts.
 const JOB_MAX_ATTEMPTS: u32 = 4;
@@ -170,10 +191,27 @@ async fn build_runtime(env: &Env) -> anyhow::Result<WorkerRuntime> {
 }
 
 async fn runtime(env: &Env) -> anyhow::Result<&'static WorkerRuntime> {
-    let env = env.clone();
-    RUNTIME
-        .get_or_try_init(move || async move { build_runtime(&env).await })
-        .await
+    loop {
+        if let Some(rt) = RUNTIME.get() {
+            return Ok(rt);
+        }
+
+        // Never await another request's initialization future: workerd cancels
+        // cross-request waits as hung. Waiters poll with their own timers.
+        if let Some(_guard) = RuntimeInitGuard::try_acquire() {
+            match build_runtime(env).await {
+                Ok(rt) => {
+                    let _ = RUNTIME.set(rt);
+                    return RUNTIME.get().ok_or_else(|| {
+                        anyhow::anyhow!("Worker runtime unavailable after initialization")
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        crate::runtime::sleep(RUNTIME_INIT_POLL_INTERVAL).await;
+    }
 }
 
 fn text_problem(status: StatusCode, detail: &str) -> axum::http::Response<Body> {
