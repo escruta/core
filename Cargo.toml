@@ -34,7 +34,7 @@ thiserror = "2"
 anyhow = "1"
 parking_lot = "0.13"
 web-time = "1"
-worker = { version = "0.9", features = ["http", "axum", "queue"] }
+worker = { version = "0.10", features = ["http", "axum", "queue"] }
 axum = { version = "0.8", default-features = false, features = ["macros", "json", "query", "matched-path", "original-uri"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 surrealdb = { version = "4.1", default-features = false, features = [
