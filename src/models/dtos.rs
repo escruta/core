@@ -349,7 +349,7 @@ pub struct SourceCreationDTO {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceTextCreationDTO {
+pub struct SourceContentCreationDTO {
     pub icon: Option<String>,
     pub title: String,
     pub content: String,

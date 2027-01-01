@@ -2,9 +2,9 @@ use crate::auth::{require_notebook_owner, AppJson, AppPath, AuthUser, ClientMeta
 use crate::db::{record_id_to_uuid, rid, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    is_valid_http_url, DbSource, DbSourceSummary, JobStartedResponse, SourceCreationDTO,
-    SourceResponseDTO, SourceRow, SourceStatus, SourceSummaryRow, SourceTextCreationDTO,
-    SourceType, SourceUpdateDTO, SourceWithContentDTO, SummaryResponse,
+    is_valid_http_url, DbSource, DbSourceSummary, JobStartedResponse, SourceContentCreationDTO,
+    SourceCreationDTO, SourceResponseDTO, SourceRow, SourceStatus, SourceSummaryRow, SourceType,
+    SourceUpdateDTO, SourceWithContentDTO, SummaryResponse,
 };
 use crate::services::touch_notebook_last_activity;
 use crate::state::AppState;
@@ -26,6 +26,8 @@ static YOUTUBE_URL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+const MAX_FILE_SOURCE_CONTENT_BYTES: usize = 20 * 1024 * 1024;
+
 pub(crate) fn is_supported_source_url(link: &str) -> bool {
     let trimmed = link.trim();
     is_valid_http_url(trimmed) && !YOUTUBE_URL.is_match(trimmed)
@@ -40,6 +42,7 @@ pub fn router() -> Router<AppState> {
                 .put(update_source),
         )
         .route("/notebooks/{notebookId}/sources/text", post(create_source_text))
+        .route("/notebooks/{notebookId}/sources/file", post(create_source_file))
         .route(
             "/notebooks/{notebookId}/sources/{sourceId}",
             get(get_source).delete(delete_source),
@@ -225,10 +228,36 @@ async fn create_source_text(
     auth: AuthUser,
     State(state): State<AppState>,
     AppPath(notebook_id): AppPath<Uuid>,
-    AppJson(dto): AppJson<SourceTextCreationDTO>,
+    AppJson(dto): AppJson<SourceContentCreationDTO>,
 ) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
     require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    create_content_source(&state, notebook_id, dto, SourceType::Text, None).await
+}
 
+async fn create_source_file(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    AppPath(notebook_id): AppPath<Uuid>,
+    AppJson(dto): AppJson<SourceContentCreationDTO>,
+) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
+    require_notebook_owner(&state.db, notebook_id, auth.user_id).await?;
+    create_content_source(
+        &state,
+        notebook_id,
+        dto,
+        SourceType::File,
+        Some(MAX_FILE_SOURCE_CONTENT_BYTES),
+    )
+    .await
+}
+
+async fn create_content_source(
+    state: &AppState,
+    notebook_id: Uuid,
+    dto: SourceContentCreationDTO,
+    source_type: SourceType,
+    max_content_bytes: Option<usize>,
+) -> AppResult<(StatusCode, Json<SourceWithContentDTO>)> {
     let mut errs = Vec::new();
     if dto.title.trim().is_empty() {
         errs.push(("title", "must not be blank"));
@@ -238,6 +267,15 @@ async fn create_source_text(
     }
     if !errs.is_empty() {
         return Err(AppError::validation(&errs));
+    }
+
+    if let Some(limit) = max_content_bytes
+        && dto.content.len() > limit
+    {
+        return Err(AppError::PayloadTooLarge(format!(
+            "The extracted content exceeds the {} MB limit.",
+            limit / (1024 * 1024)
+        )));
     }
 
     let resolved_group = resolve_source_group(&state.db, notebook_id, dto.group_id).await?;
@@ -256,7 +294,7 @@ async fn create_source_text(
                 content: $content,
                 is_converted_by_ai: false,
                 status: 'PENDING',
-                source_type: 'TEXT',
+                source_type: $source_type,
                 link: NONE,
                 created_at: $now,
                 updated_at: $now
@@ -272,6 +310,7 @@ async fn create_source_text(
         .bind(("icon", dto.icon.clone()))
         .bind(("title", dto.title.clone()))
         .bind(("content", dto.content.clone()))
+        .bind(("source_type", source_type.as_db_str().to_string()))
         .bind(("now", now))
         .await?
         .check()?;
@@ -302,7 +341,7 @@ async fn create_source_text(
         is_converted_by_ai: false,
         summary: None,
         status: SourceStatus::Pending.as_db_str().to_string(),
-        r#type: Some(SourceType::Text.as_db_str().to_string()),
+        r#type: Some(source_type.as_db_str().to_string()),
         link: None,
         created_at: Some(now),
         updated_at: Some(now),

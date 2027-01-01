@@ -3480,3 +3480,75 @@ async fn vector_index_reconciles_when_embedding_dimensions_change() {
         .unwrap();
     assert!(!kg_hits.entities.is_empty());
 }
+
+#[tokio::test]
+async fn file_sources_store_client_extracted_markdown() {
+    let env = setup_test_env().await;
+    let (_, token) = register_user(&env, "PDF Learner").await;
+
+    let (status, body) = send_json(
+        &env.app,
+        Method::POST,
+        "/notebooks",
+        Some(&token),
+        Some(json!({ "icon": "📐", "title": "Linear Algebra" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let nb_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let markdown = "# Linear Systems\n\nA system of linear equations can be solved with Gaussian elimination.";
+    let (status, body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/file"),
+        Some(&token),
+        Some(json!({
+            "title": "Linear Algebra Notes",
+            "content": markdown,
+            "groupId": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["type"], "File");
+    assert_eq!(created["status"], "PENDING");
+    let source_id = created["id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, source_body) = send_json(
+            &env.app,
+            Method::GET,
+            &format!("/notebooks/{nb_id}/sources/{source_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        let source: Value = serde_json::from_str(&source_body).unwrap();
+        if source["status"] == "READY" {
+            assert_eq!(source["type"], "File");
+            assert_eq!(source["content"], markdown);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "file source did not become READY in time"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let (status, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/notebooks/{nb_id}/sources/file"),
+        Some(&token),
+        Some(json!({ "title": "Empty", "content": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

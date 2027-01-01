@@ -61,6 +61,9 @@ pub enum AppError {
     #[error("Too many requests: {0}")]
     RateLimitExceeded(String),
 
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("Response status {status}: {reason}")]
     Status { status: StatusCode, reason: String },
 
@@ -159,6 +162,10 @@ impl IntoResponse for AppError {
             AppError::RateLimitExceeded(msg) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 ProblemDetail::new(StatusCode::TOO_MANY_REQUESTS, "Too many requests", Some(msg)),
+            ),
+            AppError::PayloadTooLarge(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ProblemDetail::new(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large", Some(msg)),
             ),
             AppError::Status { status, reason } => (
                 status,
