@@ -1,16 +1,174 @@
 use crate::config::{AppConfig, EmbeddingIndexType};
 use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
 use rand::RngExt;
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 use surrealdb::engine::any::{self, Any};
+use surrealdb::method::IntoVariables;
 use surrealdb::opt::auth::Root;
 use surrealdb::opt::Config;
-use surrealdb::types::{Array, Number, Object, RecordId, RecordIdKey, SurrealValue, ToSql, Value};
+use surrealdb::types::{
+    Array, AuthError, NotAllowedError, Number, Object, RecordId, RecordIdKey, SurrealValue, ToSql,
+    Value, Variables,
+};
 use surrealdb::{IndexedResults, Surreal};
 use uuid::Uuid;
 
-pub type Db = Arc<Surreal<Any>>;
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<DbInner>,
+}
+
+struct DbInner {
+    client: RwLock<Arc<Surreal<Any>>>,
+    reconnect: Option<DbTarget>,
+}
+
+#[derive(Clone)]
+struct DbTarget {
+    endpoint: String,
+    is_local_mem: bool,
+    namespace: String,
+    database: String,
+    token: String,
+    user: String,
+    password: String,
+}
+
+impl Db {
+    fn new(client: Surreal<Any>, reconnect: Option<DbTarget>) -> Self {
+        Self {
+            inner: Arc::new(DbInner {
+                client: RwLock::new(Arc::new(client)),
+                reconnect,
+            }),
+        }
+    }
+
+    pub fn query(&self, query: impl AsRef<str>) -> DbQuery {
+        DbQuery {
+            db: self.clone(),
+            sql: query.as_ref().to_string(),
+            variables: Ok(Variables::new()),
+        }
+    }
+
+    fn client(&self) -> Arc<Surreal<Any>> {
+        self.inner.client.read().clone()
+    }
+
+    fn can_reconnect(&self) -> bool {
+        self.inner.reconnect.is_some()
+    }
+
+    async fn reconnect(&self) -> anyhow::Result<()> {
+        let Some(target) = self.inner.reconnect.as_ref() else {
+            anyhow::bail!("SurrealDB target is not reconnectable");
+        };
+        let client = connect_target(target).await?;
+        *self.inner.client.write() = Arc::new(client);
+        Ok(())
+    }
+}
+
+pub struct DbQuery {
+    db: Db,
+    sql: String,
+    variables: Result<Variables, surrealdb::Error>,
+}
+
+impl DbQuery {
+    pub fn bind(mut self, vars: impl IntoVariables) -> Self {
+        self.variables = match (self.variables, vars.into_variables()) {
+            (Ok(mut a), Ok(b)) => {
+                a.extend(b);
+                Ok(a)
+            }
+            (Ok(_), Err(e)) => Err(e),
+            (Err(e), Ok(_)) => Err(e),
+            (Err(e), Err(_)) => Err(e),
+        };
+        self
+    }
+
+    async fn execute(self) -> surrealdb::Result<IndexedResults> {
+        let variables = self.variables?;
+        let mut retried_after_reconnect = false;
+
+        loop {
+            let client = self.db.client();
+            let result = client
+                .query(self.sql.clone())
+                .bind(variables.clone())
+                .await
+                .and_then(|res| res.check());
+
+            match result {
+                Ok(results) => return Ok(results),
+                Err(err)
+                    if !retried_after_reconnect
+                        && self.db.can_reconnect()
+                        && is_auth_error(&err) =>
+                {
+                    retried_after_reconnect = true;
+                    tracing::warn!(
+                        "SurrealDB authentication error ({}); reconnecting and retrying query",
+                        err.message()
+                    );
+                    if let Err(reconnect_err) = self.db.reconnect().await {
+                        tracing::error!("SurrealDB reconnection failed: {reconnect_err:#}");
+                        return Err(surrealdb::Error::internal(format!(
+                            "SurrealDB reconnection failed: {reconnect_err:#}"
+                        )));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl IntoFuture for DbQuery {
+    type Output = surrealdb::Result<IndexedResults>;
+    type IntoFuture = futures::future::BoxFuture<'static, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(worker::send::SendFuture::new(self.execute()))
+    }
+}
+
+fn is_auth_error(err: &surrealdb::Error) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(NotAllowedError::Auth(auth)) = error.not_allowed_details()
+            && matches!(
+                auth,
+                AuthError::TokenExpired
+                    | AuthError::SessionExpired
+                    | AuthError::InvalidAuth
+                    | AuthError::UnexpectedAuth
+            )
+        {
+            return true;
+        }
+        let message = error.message().to_ascii_lowercase();
+        if message.contains("token has expired")
+            || message.contains("token expired")
+            || message.contains("session not found")
+            || message.contains("session_not_found")
+            || message.contains("not authenticated")
+            || message.contains("anonymous")
+            || message.contains("401 unauthorized")
+            || (message.contains("401") && message.contains("authentication"))
+        {
+            return true;
+        }
+        current = error.cause();
+    }
+    false
+}
 
 const MIGRATIONS: &[(&str, &str, &str)] = &[
     (
@@ -56,12 +214,25 @@ pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
         || endpoint.starts_with("memory?")
         || endpoint.starts_with("mem://");
 
+    let target = DbTarget {
+        endpoint,
+        is_local_mem,
+        namespace: config.db_namespace.clone(),
+        database: config.db_database.clone(),
+        token: config.db_token.trim().to_string(),
+        user: config.db_user.clone(),
+        password: config.db_password.clone(),
+    };
+
     let delays_ms = [150u64, 300, 600, 1_200, 2_000, 3_000];
     let mut attempt = 0usize;
 
     loop {
-        match connect_once(&endpoint, is_local_mem, config).await {
-            Ok(db) => return Ok(Arc::new(db)),
+        match connect_once(&target).await {
+            Ok(db) => {
+                let reconnect = (!is_local_mem).then(|| target.clone());
+                return Ok(Db::new(db, reconnect));
+            }
             Err(err) => {
                 if attempt < delays_ms.len() && is_retryable_error(&err) {
                     let jitter = rand::rng().random_range(0..=150);
@@ -82,12 +253,36 @@ pub async fn connect(config: &AppConfig) -> anyhow::Result<Db> {
     }
 }
 
-async fn connect_once(
-    endpoint: &str,
-    is_local_mem: bool,
-    config: &AppConfig,
-) -> anyhow::Result<Surreal<Any>> {
-    if !is_local_mem {
+async fn connect_target(target: &DbTarget) -> anyhow::Result<Surreal<Any>> {
+    let delays_ms = [100u64, 250, 500, 1_000, 1_500];
+    let mut attempt = 0usize;
+
+    loop {
+        match connect_once(target).await {
+            Ok(db) => return Ok(db),
+            Err(err) => {
+                if attempt < delays_ms.len() && is_retryable_error(&err) {
+                    let jitter = rand::rng().random_range(0..=150);
+                    let delay = Duration::from_millis(delays_ms[attempt] + jitter);
+                    tracing::warn!(
+                        "SurrealDB reconnection attempt {} failed ({}); retrying in {:?}...",
+                        attempt + 1,
+                        err,
+                        delay
+                    );
+                    worker::send::SendFuture::new(worker::Delay::from(delay)).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn connect_once(target: &DbTarget) -> anyhow::Result<Surreal<Any>> {
+    let endpoint = &target.endpoint;
+    if !target.is_local_mem {
         check_surreal_health(endpoint).await?;
     }
 
@@ -97,21 +292,20 @@ async fn connect_once(
 
     let db = any::connect((endpoint.to_string(), surreal_cfg)).await?;
 
-    if !is_local_mem {
-        let token = config.db_token.trim();
-        if !token.is_empty() {
-            db.authenticate(token).await?;
-        } else if !config.db_user.trim().is_empty() {
+    if !target.is_local_mem {
+        if !target.token.is_empty() {
+            db.authenticate(&target.token).await?;
+        } else if !target.user.trim().is_empty() {
             db.signin(Root {
-                username: config.db_user.clone(),
-                password: config.db_password.clone(),
+                username: target.user.clone(),
+                password: target.password.clone(),
             })
             .await?;
         }
     }
 
-    db.use_ns(&config.db_namespace)
-        .use_db(&config.db_database)
+    db.use_ns(&target.namespace)
+        .use_db(&target.database)
         .await?;
 
     Ok(db)

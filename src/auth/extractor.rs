@@ -48,7 +48,7 @@ impl FromRequestParts<AppState> for AuthUser {
         let access = state
             .token_service
             .validate_token(&token)
-            .await
+            .await?
             .ok_or_else(|| AppError::Unauthorized(Some("Invalid or expired token".to_string())))?;
 
         Ok(AuthUser {

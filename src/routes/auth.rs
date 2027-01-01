@@ -141,7 +141,7 @@ async fn introspect(
         return Err(AppError::BadRequest("Missing required parameter 'token'".to_string()));
     };
 
-    if let Some(t) = state.token_service.validate_token(&token).await {
+    if let Some(t) = state.token_service.validate_token(&token).await? {
         Ok(Json(json!({
             "active": true,
             "sub": t.user_id,

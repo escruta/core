@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::db::{rid, rid_str, Db};
+use crate::error::AppResult;
 use crate::models::{AccessTokenRecord, DbAccessToken};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -78,7 +79,7 @@ impl TokenService {
         })
     }
 
-    pub async fn validate_token(&self, raw_token: &str) -> Option<AccessTokenRecord> {
+    pub async fn validate_token(&self, raw_token: &str) -> AppResult<Option<AccessTokenRecord>> {
         let hashed_token = hash_sha256_hex(raw_token);
         let now = Utc::now();
 
@@ -87,13 +88,14 @@ impl TokenService {
             .db
             .query("SELECT * FROM ONLY $id")
             .bind(("id", token_rid.clone()))
-            .await
-            .ok()?
-            .check()
-            .ok()?;
+            .await?
+            .check()?;
 
-        let db_row: Option<DbAccessToken> = res.take(0).ok()?;
-        let record = AccessTokenRecord::try_from(db_row?).ok()?;
+        let db_row: Option<DbAccessToken> = res.take(0)?;
+        let Some(db_row) = db_row else {
+            return Ok(None);
+        };
+        let record = AccessTokenRecord::try_from(db_row)?;
 
         if record.expires_at <= now {
             let _ = self
@@ -101,10 +103,10 @@ impl TokenService {
                 .query("DELETE $id RETURN NONE")
                 .bind(("id", token_rid))
                 .await;
-            return None;
+            return Ok(None);
         }
 
-        Some(record)
+        Ok(Some(record))
     }
 
     pub async fn list_sessions(&self, user_id: Uuid) -> Vec<AccessTokenRecord> {
