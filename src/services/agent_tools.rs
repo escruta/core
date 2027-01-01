@@ -726,7 +726,7 @@ impl NotebookAgentToolset {
         let step_id = self.trace_recorder.start_step(
             "read",
             "Reading source",
-            Some(clean_id.to_string()),
+            None,
             clean_text(rationale),
         );
 
@@ -856,7 +856,7 @@ impl NotebookAgentToolset {
         let step_id = self.trace_recorder.start_step(
             "read",
             "Reading source chunks",
-            Some(format!("{clean_id} [{start}-{end}]")),
+            None,
             clean_text(rationale),
         );
 
@@ -928,7 +928,7 @@ impl NotebookAgentToolset {
             self.trace_recorder.complete_step_with_detail(
                 &step_id,
                 Some(title.clone()),
-                Some("No chunks in range".to_string()),
+                Some("No passages in range".to_string()),
                 Some(vec![title]),
             );
             return message;
@@ -945,19 +945,18 @@ impl NotebookAgentToolset {
         } else {
             format!("chunks {first_idx}-{last_idx}")
         };
-        let detail_label = format!("{title} ({range_label})");
         let result_label = if total_chunks > 0 {
-            format!("Loaded {} of {total_chunks} chunks", docs.len())
+            format!("Loaded {} of {total_chunks} passages", docs.len())
         } else {
             format!(
-                "Loaded {} chunk{}",
+                "Loaded {} passage{}",
                 docs.len(),
                 if docs.len() == 1 { "" } else { "s" }
             )
         };
         self.trace_recorder.complete_step_with_detail(
             &step_id,
-            Some(detail_label),
+            Some(title.clone()),
             Some(result_label),
             Some(vec![title.clone()]),
         );
@@ -988,7 +987,7 @@ impl NotebookAgentToolset {
         let step_id = self.trace_recorder.start_step(
             "read",
             "Reading surrounding context",
-            Some(clean_id.to_string()),
+            None,
             clean_text(rationale),
         );
 
@@ -1072,7 +1071,7 @@ impl NotebookAgentToolset {
         let title = resolve_title(Some(&anchor.title));
         self.trace_recorder.complete_step_with_detail(
             &step_id,
-            Some(format!("{title} (around chunk {})", anchor.chunk_index)),
+            Some(title.clone()),
             Some(format!(
                 "Loaded {} passage{}",
                 docs.len(),
@@ -1099,7 +1098,7 @@ impl NotebookAgentToolset {
         let clean_group_id = clean_text(group_id);
         let detail = clean_query
             .clone()
-            .or_else(|| clean_group_id.as_ref().map(|g| format!("Group {g}")))
+            .or_else(|| clean_group_id.as_ref().map(|_| "Selected group".to_string()))
             .unwrap_or_else(|| "All scoped sources".to_string());
 
         let step_id = self.trace_recorder.start_step(
@@ -1448,15 +1447,10 @@ impl NotebookAgentToolset {
 
     pub async fn fetch_url(&self, url: &str, rationale: Option<&str>) -> String {
         let clean_url = url.trim();
-        let detail = if clean_url.is_empty() {
-            "Web page".to_string()
-        } else {
-            clean_url.to_string()
-        };
         let step_id = self.trace_recorder.start_step(
             "read",
             "Reading web page",
-            Some(detail),
+            None,
             clean_text(rationale),
         );
 
@@ -1501,9 +1495,9 @@ impl NotebookAgentToolset {
             &step_id,
             Some(title.clone()),
             Some(if truncated {
-                format!("Loaded {MAX_FETCHED_WEB_PAGE_CHARS} of {total_chars} chars")
+                "Loaded partial page".to_string()
             } else {
-                format!("Loaded {total_chars} chars")
+                "Loaded page".to_string()
             }),
             Some(vec![title.clone()]),
         );
@@ -1626,7 +1620,7 @@ impl NotebookAgentToolset {
         let detail = if clean_entity.is_empty() {
             "Entity".to_string()
         } else {
-            format!("{clean_entity} ({hops}-hop)")
+            clean_entity.to_string()
         };
         let step_id = self.trace_recorder.start_step(
             "context",
@@ -1687,7 +1681,7 @@ impl NotebookAgentToolset {
         );
         self.trace_recorder.complete_step_with_detail(
             &step_id,
-            Some(format!("{} ({}-hop)", focal.name, result.depth)),
+            Some(focal.name.clone()),
             Some(summary),
             Some(source_titles),
         );
